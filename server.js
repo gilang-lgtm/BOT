@@ -24,14 +24,11 @@ const {
   JOURNAL_FILE = "./journal.csv",
   STATE_FILE = "./state.json",
   PORT = "3000",
+  ALLOWED_ORIGIN = "*",       // Isi domain website jika sudah live, misal: "https://domainanda.com"
 } = process.env;
 
-for (const k of ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"]) {
-  if (!process.env[k]) {
-    console.error(`Env ${k} belum diisi`);
-    process.exit(1);
-  }
-}
+const USE_TELEGRAM = Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
+
 if (AI_FILTER === "true" && !GEMINI_API_KEY) {
   console.error("AI_FILTER=true membutuhkan GEMINI_API_KEY dari Google AI Studio");
   process.exit(1);
@@ -74,8 +71,9 @@ const fmt = (v) =>
       });
 const html = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-// ---------- Telegram API ----------
+// ---------- Telegram API (Opsional, hanya jalan jika env Telegram diisi) ----------
 async function tg(method, body) {
+  if (!USE_TELEGRAM) return null;
   const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -88,9 +86,9 @@ async function tg(method, body) {
   return j.result;
 }
 const sendTelegram = (text, extra = {}) =>
-  tg("sendMessage", { chat_id: TELEGRAM_CHAT_ID, text: text.slice(0, 3900), ...extra });
+  USE_TELEGRAM ? tg("sendMessage", { chat_id: TELEGRAM_CHAT_ID, text: text.slice(0, 3900), ...extra }) : Promise.resolve(null);
 const clearButtons = (messageId) =>
-  messageId
+  USE_TELEGRAM && messageId
     ? tg("editMessageReplyMarkup", {
         chat_id: TELEGRAM_CHAT_ID,
         message_id: Number(messageId),
@@ -98,11 +96,29 @@ const clearButtons = (messageId) =>
       }).catch(() => {})
     : Promise.resolve();
 
-// ---------- Kontrol AI & Status Bot ----------
+// ---------- State Global Bot & Web Dashboard ----------
 let dayKey = "";
 let dayCount = 0;
 let isPaused = false;
 let isAutoExec = AUTO_EXECUTE === "true";
+let minScore = Number(MIN_AI_SCORE);
+
+let latestBars = [];
+let latestIndicators = { price: "-", ema20: "-", ema50: "-", atr14: "-" };
+let latestAiEval = null;
+let pendingSignal = null;
+const sseClients = new Set();
+
+function broadcast(event, data) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(payload);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
 
 function aiBudgetOk() {
   const today = new Date().toISOString().slice(0, 10);
@@ -114,6 +130,9 @@ function aiBudgetOk() {
 }
 
 function calcIndicatorsForAI(bars) {
+  if (!bars || bars.length < 50) {
+    return { price: "-", ema20: "-", ema50: "-", atr14: "-" };
+  }
   const closes = bars.map((b) => b.c);
   const ema = (arr, p) => {
     const k = 2 / (p + 1);
@@ -131,6 +150,7 @@ function calcIndicatorsForAI(bars) {
     atrSum += tr;
   }
   return {
+    price: bars[bars.length - 1].c.toFixed(2),
     ema20: ema(closes, 20).toFixed(2),
     ema50: ema(closes, 50).toFixed(2),
     atr14: (atrSum / 14).toFixed(2),
@@ -179,13 +199,13 @@ KERANGKA EVALUASI:
 3. DISPLACEMENT & STRUKTUR PASAR: Evaluasi dorongan candle terhadap ATR14 (${ind.atr14}) serta konfirmasi MSS / CHoCH / BOS.
 4. LOKASI ENTRY & RISIKO: Periksa apakah entry segar, SL logis, dan tidak melawan momentum besar.
 5. PENILAIAN SKOR (0-100):
-   - Trend alignment (0-20), Liquidity quality (0-20), Structure confirmation (0-20), Displacement (0-15), Entry location (0-15), Volatility & session (0-10).
+  - Trend alignment (0-20), Liquidity quality (0-20), Structure confirmation (0-20), Displacement (0-15), Entry location (0-15), Volatility & session (0-10).
 6. ATURAN KEPUTUSAN:
-   - APPROVE: Skor >= 75, arah didukung bukti kuat.
-   - CAUTION: Skor 50-74, setup layak dengan catatan risiko terukur.
-   - REJECT: Skor < 50, ada kontradiksi fatal atau setup lemah.
-   - WAIT_CONFIRMATION: Sinyal awal terlihat tapi struktur belum lengkap.
-   - INSUFFICIENT_DATA: Data tidak cukup.
+  - APPROVE: Skor >= 75, arah didukung bukti kuat.
+  - CAUTION: Skor 50-74, setup layak dengan catatan risiko terukur.
+  - REJECT: Skor < 50, ada kontradiksi fatal atau setup lemah.
+  - WAIT_CONFIRMATION: Sinyal awal terlihat tapi struktur belum lengkap.
+  - INSUFFICIENT_DATA: Data tidak cukup.
 
 NILAI PARAMETER STANDAR:
 - trend_alignment: "Strong" | "Valid" | "Weak" | "Unknown"
@@ -269,6 +289,15 @@ const COLS = [
 ];
 const esc = (v) => String(v ?? "").replace(/[,\r\n]+/g, " ").trim();
 
+// Konversi selisih harga ke pips (XAU/USD: 1 pip = 0.10 | Forex mayor: 1 pip = 0.0001)
+function calcPips(pair, priceA, priceB) {
+  const diff = Math.abs(Number(priceA) - Number(priceB));
+  if (Number.isNaN(diff)) return 0;
+  const p = String(pair).toUpperCase();
+  const mult = p.includes("XAU") || p.includes("GOLD") ? 10 : p.includes("JPY") ? 100 : 10000;
+  return Math.round(diff * mult * 10) / 10;
+}
+
 function readJournal() {
   if (!fs.existsSync(JOURNAL_FILE)) return [];
   const lines = fs.readFileSync(JOURNAL_FILE, "utf8").split("\n").filter(Boolean);
@@ -278,7 +307,13 @@ function readJournal() {
   }
   return lines.slice(1).map((l) => {
     const c = l.split(",");
-    return Object.fromEntries(COLS.map((k, i) => [k, c[i] ?? ""]));
+    const row = Object.fromEntries(COLS.map((k, i) => [k, c[i] ?? ""]));
+    // Tambahkan atribut virtual untuk tampilan Website
+    row.sl_pips = calcPips(row.pair, row.entry, row.sl);
+    row.tp_pips = calcPips(row.pair, row.entry, row.tp1);
+    const scoreMatch = String(row.catatan || "").match(/(\d+)\/100/);
+    row.score = scoreMatch ? scoreMatch[1] : "-";
+    return row;
   });
 }
 
@@ -297,8 +332,8 @@ function updateRow(id, fn) {
 }
 
 function summarize(rows) {
-  const closed = rows.filter((r) => r.status === "SL" || r.status === "TP1");
-  const wins = closed.filter((r) => r.status === "TP1").length;
+  const closed = rows.filter((r) => r.status === "SL" || r.status === "TP1" || r.status === "EXPIRED");
+  const wins = closed.filter((r) => Number(r.hasil_r || 0) > 0).length;
   return {
     closed: closed.length,
     wins,
@@ -307,15 +342,6 @@ function summarize(rows) {
     winRate: closed.length ? (wins / closed.length) * 100 : 0,
     totalR: closed.reduce((s, r) => s + Number(r.hasil_r || 0), 0),
   };
-}
-
-// Konversi selisih harga ke pips (XAU/USD: 1 pip = 0.10 | Forex mayor: 1 pip = 0.0001)
-function calcPips(pair, priceA, priceB) {
-  const diff = Math.abs(Number(priceA) - Number(priceB));
-  if (Number.isNaN(diff)) return 0;
-  const p = String(pair).toUpperCase();
-  const mult = p.includes("XAU") || p.includes("GOLD") ? 10 : p.includes("JPY") ? 100 : 10000;
-  return Math.round(diff * mult * 10) / 10;
 }
 
 function recapText() {
@@ -328,13 +354,10 @@ function recapText() {
     line("Semua kandidat", summarize(rows)),
   ].join("\n");
 
-  // Ambil 15 transaksi terbaru yang dieksekusi AI (atau semua kandidat jika belum ada)
   const executed = rows.filter((r) => r.aksi === "DIAMBIL").slice(-15);
   if (!executed.length) return summaryHeader;
 
   const details = executed.map((r, idx) => {
-    const slPips = calcPips(r.pair, r.entry, r.sl);
-    const tpPips = calcPips(r.pair, r.entry, r.tp1);
     const statusIcon =
       r.status === "TP1" ? "✅" :
       r.status === "SL" ? "❌" :
@@ -343,22 +366,56 @@ function recapText() {
 
     return (
       `${idx + 1}. ${statusIcon} ${r.side} ${r.pair} [${r.status}${rText}]\n` +
-      `   Entry: ${r.entry} | SL: ${r.sl} (${slPips} pips) | TP: ${r.tp1} (${tpPips} pips)`
+      `   Entry: ${r.entry} | SL: ${r.sl} (${r.sl_pips} pips) | TP: ${r.tp1} (${r.tp_pips} pips)`
     );
   });
 
   return `${summaryHeader}\n\n📋 Detail Eksekusi AI (Terbaru):\n${details.join("\n")}`;
 }
 
-// ---------- Penanganan Sinyal Baru (Dengan Auto-Execute AI) ----------
-async function handleSignal(job, e, bars) {
-  if (isPaused) {
+function getDashboardSnapshot() {
+  const rows = readJournal();
+  const aiRows = rows.filter((r) => r.aksi === "DIAMBIL");
+  const s = summarize(aiRows);
+
+  return {
+    config: {
+      pair: jobs[0]?.pair || "XAU/USD",
+      strategies: jobs.map((j) => j.label),
+      isPaused,
+      isAutoExec,
+      minScore,
+      dayCount,
+      maxPerDay: Number(MAX_PER_DAY),
+      marketClosed: marketClosed(),
+    },
+    indicators: latestIndicators,
+    bars: latestBars.slice(-90),
+    aiEval: latestAiEval,
+    pendingSignal,
+    stats: {
+      totalExecuted: aiRows.length,
+      closed: s.closed,
+      wins: s.wins,
+      losses: s.losses,
+      open: s.open,
+      winRate: Math.round(s.winRate),
+      totalR: Number(s.totalR.toFixed(2)),
+    },
+    openPositions: aiRows.filter((r) => r.status === "OPEN").reverse(),
+    history: rows.slice(-40).reverse(),
+  };
+}
+
+// ---------- Penanganan Sinyal Baru (Dengan Auto-Execute AI + Broadcast Website) ----------
+async function handleSignal(job, e, bars, isTest = false) {
+  if (isPaused && !isTest) {
     console.log(`[PAUSED] Sinyal ${e.id} dilewati karena bot sedang di-pause.`);
     return;
   }
   if (readJournal().some((r) => r.id === e.id)) return;
   const tf = tfName(job.tf);
-  const stale = Date.now() - (e.time + job.tf * 60_000) > ttlMs;
+  const stale = !isTest && Date.now() - (e.time + job.tf * 60_000) > ttlMs;
   if (stale) return;
 
   const side = e.side;
@@ -379,7 +436,19 @@ async function handleSignal(job, e, bars) {
       reason = ai.summary || reason;
       aiScore = ai.score;
       aiDecisionTag = `[${ai.decision} ${ai.score}/100] `;
-      aiApproved = ai.score >= Number(MIN_AI_SCORE) && ai.decision !== "REJECT";
+      aiApproved = ai.score >= minScore && ai.decision !== "REJECT";
+
+      // Simpan hasil AI untuk kartu AI Setup Evaluation di Website
+      latestAiEval = {
+        ...ai,
+        pair: job.pair,
+        tf,
+        side,
+        entry,
+        sl,
+        tp,
+        time: new Date().toISOString(),
+      };
 
       const badgeIcon =
         ai.decision === "APPROVE" ? "🟢" :
@@ -418,6 +487,7 @@ async function handleSignal(job, e, bars) {
 
   if (isAutoExec) {
     showButtons = false;
+    pendingSignal = null;
     if (aiApproved) {
       try {
         const res = await executor.open({ pair: job.pair, entry, sl, tp1: tp }, side);
@@ -433,8 +503,20 @@ async function handleSignal(job, e, bars) {
       }
     } else {
       aksiStatus = "SKIP";
-      autoFooter = `🛡️ <b>AI MENOLAK SETUP (Skor ${aiScore}/100 &lt; ${MIN_AI_SCORE})</b>\n<i>Tidak buka posisi karena risiko terlalu tinggi.</i>`;
+      autoFooter = `🛡️ <b>AI MENOLAK SETUP (Skor ${aiScore}/100 &lt; ${minScore})</b>\n<i>Tidak buka posisi karena risiko terlalu tinggi.</i>`;
     }
+  } else {
+    pendingSignal = {
+      id: e.id,
+      pair: job.pair,
+      tf,
+      side,
+      entry,
+      sl,
+      tp,
+      reason,
+      score: aiScore,
+    };
   }
 
   const isBuy = side === "BUY";
@@ -473,7 +555,7 @@ async function handleSignal(job, e, bars) {
     };
   }
 
-  const sent = await sendTelegram(text, extra);
+  const sent = await sendTelegram(text, extra).catch(() => null);
 
   const rows = readJournal();
   rows.push({
@@ -497,6 +579,7 @@ async function handleSignal(job, e, bars) {
     catatan: `${aiDecisionTag}${reason}`,
   });
   writeJournal(rows);
+  broadcast("update", getDashboardSnapshot());
   console.log(`Sinyal diproses (${aksiStatus}):`, e.id);
 }
 
@@ -507,7 +590,11 @@ async function handleResult(e) {
     r.status = e.outcome;
     r.hasil_r = String(e.r ?? 0);
   });
-  if (!row || row.status !== e.outcome || row.aksi !== "DIAMBIL") return;
+  if (!row) return;
+
+  broadcast("update", getDashboardSnapshot());
+
+  if (row.status !== e.outcome || row.aksi !== "DIAMBIL") return;
 
   const rVal = Number(e.r ?? 0);
   const rText = `${rVal >= 0 ? "+" : ""}${rVal}R`;
@@ -517,10 +604,10 @@ async function handleResult(e) {
                           `🛡️ <b>BREAK-EVEN / TUTUP (${rText}):</b> ${row.pair} ${row.tf} ${row.side}`;
   const noteLine = e.note ? `\n<i>${html(e.note)}</i>` : "";
 
-  await sendTelegram(`${title}${noteLine}\n\n${html(recapText())}`, { parse_mode: "HTML" });
+  await sendTelegram(`${title}${noteLine}\n\n${html(recapText())}`, { parse_mode: "HTML" }).catch(() => {});
 }
 
-// ---------- Handler Tombol Manual (Jika Mode Manual) ----------
+// ---------- Handler Tombol Manual Telegram ----------
 async function onCallback(cb) {
   if (String(cb.message?.chat?.id) !== String(TELEGRAM_CHAT_ID)) return;
   const answer = (text, alert = false) =>
@@ -534,6 +621,8 @@ async function onCallback(cb) {
 
   if (action === "skip") {
     updateRow(id, (r) => { r.aksi = "SKIP"; });
+    pendingSignal = null;
+    broadcast("update", getDashboardSnapshot());
     await answer("Sinyal di-SKIP");
     await clearButtons(msgId);
     await sendTelegram(`⚪ <b>SKIP:</b> ${row.pair} ${row.tf}`, { parse_mode: "HTML" });
@@ -547,6 +636,8 @@ async function onCallback(cb) {
     await answer(`Mengirim order ${chosenSide}...`);
     const res = await executor.open(row, chosenSide);
     updateRow(id, (r) => { r.aksi = "DIAMBIL"; r.side = chosenSide; });
+    pendingSignal = null;
+    broadcast("update", getDashboardSnapshot());
     await clearButtons(msgId);
     await sendTelegram(`✅ <b>ORDER TERKIRIM (${chosenSide} ${row.pair})</b>\n${html(res.note)}`, { parse_mode: "HTML" });
   } catch (err) {
@@ -563,12 +654,12 @@ async function onMessage(m) {
     await sendTelegram(
       `🤖 <b>Gemini Auto-Trading Bot Menu</b>\n\n` +
         `⚙️ <b>Mode Eksekusi</b>\n` +
-        `/auto_on — AI langsung eksekusi otomatis (skor >= ${MIN_AI_SCORE})\n` +
+        `/auto_on — AI langsung eksekusi otomatis (skor >= ${minScore})\n` +
         `/auto_off — Ubah ke mode konfirmasi tombol manual\n` +
         `/pause & /resume — Hentikan/lanjutkan pemantauan\n\n` +
         `📊 <b>Analisa & Jurnal</b>\n` +
-        `/rekap — Cek hasil profit/loss AI (cek besok pagi!)\n` +
-        `/open — Lihat posisi yang masih aktif & dipantau Trailing Stop\n` +
+        `/rekap — Cek hasil profit/loss AI\n` +
+        `/open — Lihat posisi yang masih aktif\n` +
         `/status — Cek status bot & kuota AI\n` +
         `/analisa — Minta Gemini analisa market saat ini\n` +
         `/tes_sinyal — Simulasi eksekusi sinyal\n` +
@@ -577,15 +668,19 @@ async function onMessage(m) {
     );
   } else if (cmd === "/auto_on") {
     isAutoExec = true;
-    await sendTelegram(`🤖 <b>Mode AUTO-EXECUTE AKTIF.</b> AI akan langsung membuka posisi simulasi jika skor >= ${MIN_AI_SCORE}/100.`, { parse_mode: "HTML" });
+    broadcast("update", getDashboardSnapshot());
+    await sendTelegram(`🤖 <b>Mode AUTO-EXECUTE AKTIF.</b> AI akan langsung membuka posisi simulasi jika skor >= ${minScore}/100.`, { parse_mode: "HTML" });
   } else if (cmd === "/auto_off") {
     isAutoExec = false;
-    await sendTelegram("👆 <b>Mode MANUAL AKTIF.</b> Bot akan menampilkan tombol BUY / SELL / SKIP.", { parse_mode: "HTML" });
+    broadcast("update", getDashboardSnapshot());
+    await sendTelegram("👆 <b>Mode MANUAL AKTIF.</b>", { parse_mode: "HTML" });
   } else if (cmd === "/pause") {
     isPaused = true;
+    broadcast("update", getDashboardSnapshot());
     await sendTelegram("⏸️ <b>Bot di-PAUSE.</b>", { parse_mode: "HTML" });
   } else if (cmd === "/resume") {
     isPaused = false;
+    broadcast("update", getDashboardSnapshot());
     await sendTelegram("▶️ <b>Bot AKTIF kembali.</b>", { parse_mode: "HTML" });
   } else if (cmd === "/status") {
     const rows = readJournal();
@@ -594,7 +689,7 @@ async function onMessage(m) {
     await sendTelegram(
       `📡 <b>Status Bot (${wib} WIB)</b>\n` +
         `• Kondisi: <b>${isPaused ? "⏸️ PAUSED" : "🟢 AKTIF"}</b>\n` +
-        `• Eksekusi AI: <b>${isAutoExec ? `🤖 AUTO (Skor >= ${MIN_AI_SCORE})` : "👆 MANUAL"}</b>\n` +
+        `• Eksekusi AI: <b>${isAutoExec ? `🤖 AUTO (Skor >= ${minScore})` : "👆 MANUAL"}</b>\n` +
         `• Trailing Stop: <b>AKTIF (+0.6R BE, Trail 0.5R)</b>\n` +
         `• Strategi: <b>${jobs.map((j) => j.label).join(", ")}</b>\n` +
         `• Kuota AI Hari Ini: <b>${dayCount} / ${MAX_PER_DAY}</b>\n` +
@@ -608,7 +703,7 @@ async function onMessage(m) {
       return;
     }
     const list = openRows
-      .map((r, i) => `${i + 1}. <b>${r.side} ${r.pair}</b> (${r.tf})\n   Entry: ${r.entry} | SL Awal: ${r.sl} | TP: ${r.tp1}`)
+      .map((r, i) => `${i + 1}. <b>${r.side} ${r.pair}</b> (${r.tf})\n   Entry: ${r.entry} | SL: ${r.sl} (${r.sl_pips}p) | TP: ${r.tp1} (${r.tp_pips}p)`)
       .join("\n\n");
     await sendTelegram(`📂 <b>Posisi Aktif AI (${openRows.length}):</b>\n\n${list}`, { parse_mode: "HTML" });
   } else if (cmd === "/rekap") {
@@ -618,7 +713,10 @@ async function onMessage(m) {
       fs.renameSync(JOURNAL_FILE, JOURNAL_FILE.replace(/\.csv$/, "") + `-arsip-${Date.now()}.csv`);
     }
     writeJournal([]);
-    await sendTelegram("🗑️ <b>Jurnal berhasil di-reset!</b> Siap mencatat performa AI mulai sekarang.", { parse_mode: "HTML" });
+    latestAiEval = null;
+    pendingSignal = null;
+    broadcast("update", getDashboardSnapshot());
+    await sendTelegram("🗑️ <b>Jurnal berhasil di-reset!</b>", { parse_mode: "HTML" });
   } else if (cmd === "/analisa") {
     await sendTelegram("🔍 Menarik data candle & meminta analisa Gemini...");
     try {
@@ -654,12 +752,13 @@ async function onMessage(m) {
       tp1: Number((last.c + 4.5).toFixed(2)),
       rr1: 1.5,
       reason: "Simulasi Bullish Liquidity Sweep + Displacement MSS di atas EMA20",
-    }, bars);
+    }, bars, true);
   }
 }
 
 // ---------- Polling & Jadwal ----------
 async function pollTelegram() {
+  if (!USE_TELEGRAM) return;
   let offset = 0;
   const startTime = Date.now();
   for (;;) {
@@ -687,6 +786,10 @@ async function sweepExpired() {
     updateRow(r.id, (x) => { x.aksi = "TIDAK DIJAWAB"; });
     await clearButtons(r.msg_id);
   }
+  if (expired.length) {
+    pendingSignal = null;
+    broadcast("update", getDashboardSnapshot());
+  }
 }
 
 const loadState = () => { try { return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch { return {}; } };
@@ -701,6 +804,11 @@ function marketClosed(d = new Date()) {
 async function processJob(job, attempt = 1) {
   const tfMs = job.tf * 60_000;
   const bars = await fetchClosedBars(job.spec, job.tf, process.env);
+
+  // Simpan candle & indikator terbaru untuk chart di Website
+  latestBars = bars;
+  latestIndicators = calcIndicatorsForAI(bars);
+
   const lastBar = bars[bars.length - 1].t;
   const stateKey = `${job.spec}|${job.key}`;
   const state = loadState();
@@ -714,6 +822,7 @@ async function processJob(job, attempt = 1) {
   if (state[stateKey] == null) {
     state[stateKey] = lastBar;
     saveState(state);
+    broadcast("update", getDashboardSnapshot());
     console.log(`[${job.pair} ${job.label}] baseline di ${new Date(lastBar).toISOString()}`);
     return;
   }
@@ -732,6 +841,7 @@ async function processJob(job, attempt = 1) {
 
   state[stateKey] = lastBar;
   saveState(state);
+  broadcast("update", getDashboardSnapshot());
   const wib = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta" });
   console.log(`[${wib} WIB] Cek ${job.pair} ${job.label} | Candle: ${new Date(lastBar).toISOString()} | Event baru: ${events.length}`);
 }
@@ -756,21 +866,175 @@ function scheduleNext(tf) {
   setTimeout(async () => { await cycle(tf); scheduleNext(tf); }, next - now);
 }
 
-http.createServer((req, res) => {
-  res.writeHead(200, { "content-type": "text/plain" });
-  res.end(`Bot Aktif | Auto-Execute: ${isAutoExec}`);
-}).listen(Number(PORT), () => console.log(`Keep-alive server berjalan di port ${PORT}`));
+async function initInitialChartData() {
+  try {
+    const job = jobs[0];
+    if (job) {
+      const bars = await fetchClosedBars(job.spec, job.tf, process.env);
+      latestBars = bars;
+      latestIndicators = calcIndicatorsForAI(bars);
+    }
+  } catch (e) {
+    console.error("Gagal memuat candle awal:", e.message);
+  }
+}
+
+// ---------- HTTP & API Server untuk Website Frontend ----------
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      try { resolve(JSON.parse(body || "{}")); } catch { resolve({}); }
+    });
+  });
+}
+
+function setCors(res) {
+  res.setHeader("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
+http.createServer(async (req, res) => {
+  setCors(res);
+
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  const url = new URL(req.url, `http://${req.headers.host}`);
+
+  // 1. Stream Real-Time SSE untuk Website
+  if (url.pathname === "/api/stream") {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    res.write(`event: update\ndata: ${JSON.stringify(getDashboardSnapshot())}\n\n`);
+    sseClients.add(res);
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+
+  // 2. Endpoint JSON State
+  if (url.pathname === "/api/state" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(getDashboardSnapshot()));
+    return;
+  }
+
+  // 3. Kontrol Auto-Execute & Pause dari Website
+  if (url.pathname === "/api/control" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    if (typeof body.isAutoExec === "boolean") isAutoExec = body.isAutoExec;
+    if (typeof body.isPaused === "boolean") isPaused = body.isPaused;
+    if (body.minScore) minScore = Number(body.minScore);
+    broadcast("update", getDashboardSnapshot());
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  // 4. Eksekusi Order Manual dari Website
+  if (url.pathname === "/api/order" && req.method === "POST") {
+    const { id, action } = await readJsonBody(req);
+    const row = readJournal().find((r) => r.id === id);
+    if (row && row.aksi === "MENUNGGU") {
+      if (action === "SKIP") {
+        updateRow(id, (r) => { r.aksi = "SKIP"; });
+      } else if (action === "BUY" || action === "SELL") {
+        await executor.open(row, action);
+        updateRow(id, (r) => { r.aksi = "DIAMBIL"; r.side = action; });
+      }
+      pendingSignal = null;
+      broadcast("update", getDashboardSnapshot());
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  // 5. Tombol Tes Sinyal AI dari Website
+  if (url.pathname === "/api/simulate" && req.method === "POST") {
+    const job = jobs[0];
+    if (!latestBars.length) await initInitialChartData();
+    const last = latestBars[latestBars.length - 1] || { t: Date.now(), c: 3650.0 };
+    const side = Math.random() > 0.45 ? "BUY" : "SELL";
+    const entry = last.c;
+    const sl = side === "BUY" ? Number((entry - 3.0).toFixed(2)) : Number((entry + 3.0).toFixed(2));
+    const tp1 = side === "BUY" ? Number((entry + 4.5).toFixed(2)) : Number((entry - 4.5).toFixed(2));
+
+    await handleSignal(job, {
+      id: `SIM-${Date.now()}`,
+      time: last.t,
+      side,
+      entry,
+      sl,
+      tp1,
+      rr1: 1.5,
+      reason: `Simulasi ${side} Liquidity Sweep + Displacement MSS di ${side === "BUY" ? "atas" : "bawah"} EMA20`,
+    }, latestBars, true);
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  // 6. Reset Jurnal dari Website
+  if (url.pathname === "/api/reset" && req.method === "POST") {
+    if (fs.existsSync(JOURNAL_FILE)) {
+      fs.renameSync(JOURNAL_FILE, JOURNAL_FILE.replace(/\.csv$/, "") + `-arsip-${Date.now()}.csv`);
+    }
+    writeJournal([]);
+    latestAiEval = null;
+    pendingSignal = null;
+    broadcast("update", getDashboardSnapshot());
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  // 7. Unduh File CSV Jurnal
+  if (url.pathname === "/api/journal.csv") {
+    const csv = fs.existsSync(JOURNAL_FILE) ? fs.readFileSync(JOURNAL_FILE, "utf8") : COLS.join(",") + "\n";
+    res.writeHead(200, {
+      "Content-Type": "text/csv",
+      "Content-Disposition": 'attachment; filename="journal-ai-trading.csv"',
+    });
+    res.end(csv);
+    return;
+  }
+
+  // Default Healthcheck
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({
+    status: "Bot Aktif",
+    autoExecute: isAutoExec,
+    webClients: sseClients.size,
+  }));
+}).listen(Number(PORT), "0.0.0.0", () => console.log(`Web API & Keep-alive server berjalan di port ${PORT}`));
+
+await initInitialChartData();
 
 const tfs = [...new Set(jobs.map((j) => j.tf))];
 console.log(`Gemini Auto-Trading Bot aktif. Strategi: ${jobs.map((j) => j.label).join(", ")}`);
-await sendTelegram(
-  `🤖 <b>Bot Auto-Execute AI Aktif!</b>\n` +
-  `• Strategi: ${jobs.map((j) => j.label).join(", ")}\n` +
-  `• Trailing Stop: Aktif (+0.6R Break-Even, Trail 0.5R)\n` +
-  `• Ambang Eksekusi AI: Skor >= ${MIN_AI_SCORE}/100`,
-  { parse_mode: "HTML" }
-).catch(() => {});
 
-pollTelegram();
+if (USE_TELEGRAM) {
+  await sendTelegram(
+    `🤖 <b>Bot Auto-Execute AI Aktif!</b>\n` +
+    `• Strategi: ${jobs.map((j) => j.label).join(", ")}\n` +
+    `• Trailing Stop: Aktif (+0.6R Break-Even, Trail 0.5R)\n` +
+    `• Ambang Eksekusi AI: Skor >= ${minScore}/100`,
+    { parse_mode: "HTML" }
+  ).catch(() => {});
+
+  // Beri jeda 15 detik sebelum polling agar tidak bentrok 409 dengan container lama saat redeploy
+  setTimeout(() => pollTelegram(), 15_000);
+}
+
 setInterval(() => sweepExpired().catch(() => {}), 60_000);
 for (const tf of tfs) { await cycle(tf); scheduleNext(tf); }

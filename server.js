@@ -8,11 +8,9 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const STATE_FILE = path.join(__dirname, "terminal-state.json");
 
-// Kredensial Akses Terminal
 const TERMINAL_EMAIL = "jessicantik@gmail.com";
 const TERMINAL_PASSWORD = "jessicantik";
 
-// Izinkan akses dari hosting frontend terpisah (Cross-Origin)
 app.use(
   cors({
     origin: "*",
@@ -20,10 +18,9 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
-app.use(express.json());
+app.use(express.json({ limit: "5mb" }));
 app.use(express.static(__dirname));
 
-// ---------- STATE DEFAULT ----------
 const DEFAULT_STATE = {
   isAutoExec: true,
   isPaused: false,
@@ -75,8 +72,7 @@ const DEFAULT_STATE = {
     trend: "Valid",
     sweep: "Confirmed",
     reasons: [
-      "+ Liquidity Sweep dan Bullish MSS terkonfirmasi di atas EMA 20.",
-      "+ Guard harian, filter sesi, dan spread aktif memantau.",
+      "+ Menunggu konfirmasi setup hybrid dari MetaTrader 5...",
     ],
     updatedAt: new Date().toISOString(),
   },
@@ -84,7 +80,6 @@ const DEFAULT_STATE = {
   journal: [],
 };
 
-// ---------- PERSISTENCE: LOAD & SAVE KE DISK VPS ----------
 function loadState() {
   try {
     if (fs.existsSync(STATE_FILE)) {
@@ -116,7 +111,6 @@ function saveState(stateObj) {
 
 let db = loadState();
 
-// ---------- HELPER WAKTU WIB & KONDISI PASAR ----------
 function getTodayIsoWib() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
 }
@@ -146,9 +140,7 @@ function getMarketCondition(bars) {
   let bias = "Bias campur";
   if (bars && bars.length >= 20) {
     const recent = bars.slice(-20);
-    const first = recent[0].close;
-    const last = recent[recent.length - 1].close;
-    const diff = last - first;
+    const diff = recent[recent.length - 1].close - recent[0].close;
     if (diff > 4.5) bias = "Bullish kuat";
     else if (diff < -4.5) bias = "Bearish kuat";
     else bias = "Bias campur";
@@ -166,9 +158,10 @@ function calculateLotSize(slPips) {
   return Number(Math.max(0.01, rawLot).toFixed(2));
 }
 
-// ---------- LIVE MARKET DATA XAU/USD ----------
+// ---------- LIVE MARKET CANDLE FEED ----------
 const candleCache = {};
 let lastLivePrice = 0;
+let lastMt5TickAt = 0;
 
 function fetchYahooCandles(symbol, interval, range) {
   return new Promise((resolve, reject) => {
@@ -186,12 +179,7 @@ function fetchYahooCandles(symbol, interval, range) {
             const quote = result.indicators.quote[0];
             const bars = [];
             for (let i = 0; i < timestamps.length; i++) {
-              if (
-                quote.open[i] != null &&
-                quote.high[i] != null &&
-                quote.low[i] != null &&
-                quote.close[i] != null
-              ) {
+              if (quote.open[i] != null && quote.high[i] != null && quote.low[i] != null && quote.close[i] != null) {
                 bars.push({
                   time: timestamps[i],
                   open: Number(quote.open[i].toFixed(2)),
@@ -237,14 +225,16 @@ async function getLiveBars(tf = "5") {
     }
     const sliced = bars.slice(-100);
     candleCache[tf] = { fetchedAt: now, bars: sliced };
-    lastLivePrice = sliced[sliced.length - 1].close;
+    if (now - lastMt5TickAt > 15000) {
+      lastLivePrice = sliced[sliced.length - 1].close;
+    }
     return sliced;
-  } catch (err) {
+  } catch {
     return candleCache[tf]?.bars || [];
   }
 }
 
-// ---------- MONITOR POSISI AKTIF (PROFITLOCK + TP/SL LIVE) ----------
+// ---------- MONITOR FLOATING PNL POSISI AKTIF ----------
 function monitorPositionsWithLivePrice(currentPrice) {
   if (!currentPrice || !db.openPositions.length) return;
   let stateChanged = false;
@@ -260,6 +250,12 @@ function monitorPositionsWithLivePrice(currentPrice) {
     pos.floatingR = Number(currentR.toFixed(2));
     const slPips = slDist * 10;
     pos.floatingUsd = Number((currentR * slPips * pos.lot * 10).toFixed(2));
+
+    // Posisi dari MT5 dikelola & ditutup langsung oleh MT5 via /api/mt5/trade-closed
+    if (pos.source === "MT5") {
+      remaining.push(pos);
+      continue;
+    }
 
     if (db.riskConfig.profitLockEnabled && currentR >= db.riskConfig.lockTriggerR && !pos.isLocked) {
       const lockDist = slDist * db.riskConfig.lockSecureR;
@@ -311,7 +307,175 @@ function monitorPositionsWithLivePrice(currentPrice) {
   }
 }
 
-// ---------- REST API ENDPOINTS ----------
+// ---------- ENDPOINT METATRADER 5 (REAL-TIME BRIDGE) ----------
+
+// 1. Heartbeat harga live, spread & saldo dari MT5
+app.post("/api/mt5/heartbeat", (req, res) => {
+  const { livePrice, spreadPips, balance, syncBalance } = req.body || {};
+  if (typeof livePrice === "number" && livePrice > 0) {
+    lastLivePrice = livePrice;
+    lastMt5TickAt = Date.now();
+    monitorPositionsWithLivePrice(livePrice);
+  }
+  if (typeof spreadPips === "number" && spreadPips >= 0) {
+    db.currentSpreadPips = Number(spreadPips.toFixed(1));
+  }
+  if (syncBalance && typeof balance === "number" && balance > 0) {
+    db.balance = Number(balance.toFixed(2));
+  }
+  res.json({ ok: true });
+});
+
+// 2. Sinyal & Eksekusi Order Baru dari MT5
+app.post("/api/mt5/signal", (req, res) => {
+  const p = req.body || {};
+  const tfLabel = String(p.timeframe || "M5").toUpperCase();
+
+  db.aiEvaluation = {
+    ...db.aiEvaluation,
+    timeframe: tfLabel,
+    score: Number(p.score || 70),
+    decision: p.decision || "EXECUTE",
+    setupType: "HYBRID SMC (MT5)",
+    side: p.side || "BUY",
+    price: Number(p.price || lastLivePrice),
+    trend: p.trend || "Valid",
+    sweep: p.sweep || "Confirmed",
+    reasons: Array.isArray(p.reasons) ? p.reasons : ["+ Sinyal langsung dari MetaTrader 5"],
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (p.decision === "SKIP" || p.side === "SKIP") {
+    db.journal.unshift({
+      date: getTodayIsoWib(),
+      time: getNowTimeWib(),
+      timeframe: tfLabel,
+      side: "SKIP",
+      lot: 0,
+      entry: Number(p.price || lastLivePrice),
+      slPips: 0,
+      tpPips: 0,
+      pips: 0,
+      score: Number(p.score || 55),
+      r: 0,
+      profitUsd: 0,
+    });
+    saveState(db);
+    return res.json({ ok: true });
+  }
+
+  if (p.decision === "EXECUTE" && (p.side === "BUY" || p.side === "SELL")) {
+    const id = String(p.ticket || `MT5-${Date.now().toString().slice(-5)}`);
+    const exists = db.openPositions.some((pos) => String(pos.id) === id);
+    if (!exists) {
+      db.openPositions.unshift({
+        id,
+        source: "MT5",
+        timeframe: tfLabel,
+        side: p.side,
+        pair: "XAU/USD",
+        lot: Number(p.lot || 0.1),
+        entry: Number(p.price || lastLivePrice),
+        currentPrice: Number(p.price || lastLivePrice),
+        slOriginal: Number(p.sl || 0),
+        slCurrent: Number(p.sl || 0),
+        tp: Number(p.tp || 0),
+        isLocked: false,
+        floatingR: 0,
+        floatingUsd: 0,
+        score: Number(p.score || 75),
+        lockStatus: `MT5 Live • Lock (+${db.riskConfig.lockTriggerR}R → +${db.riskConfig.lockSecureR}R)`,
+      });
+    }
+  }
+
+  saveState(db);
+  res.json({ ok: true });
+});
+
+// 3. Notifikasi ProfitLock Aktif dari MT5
+app.post("/api/mt5/trade-locked", (req, res) => {
+  const { ticket, slCurrent, lockSecureR } = req.body || {};
+  const id = String(ticket || "");
+  const pos = db.openPositions.find((p) => String(p.id) === id);
+  if (pos) {
+    if (typeof slCurrent === "number" && slCurrent > 0) pos.slCurrent = slCurrent;
+    pos.isLocked = true;
+    pos.lockStatus = `MT5 ProfitLock +${lockSecureR ?? db.riskConfig.lockSecureR}R Secured`;
+    saveState(db);
+  }
+  res.json({ ok: true });
+});
+
+// 4. Notifikasi Posisi Ditutup dari MT5 (TP / SL / ProfitLock / Manual)
+app.post("/api/mt5/trade-closed", (req, res) => {
+  const p = req.body || {};
+  const id = String(p.ticket || "");
+
+  db.openPositions = db.openPositions.filter((pos) => String(pos.id) !== id);
+
+  if (typeof p.balance === "number" && p.balance > 0) {
+    db.balance = Number(p.balance.toFixed(2));
+  } else if (typeof p.profitUsd === "number") {
+    db.balance = Number((db.balance + p.profitUsd).toFixed(2));
+  }
+
+  db.journal.unshift({
+    date: getTodayIsoWib(),
+    time: getNowTimeWib(),
+    timeframe: String(p.timeframe || "M5").toUpperCase(),
+    side: p.side || "BUY",
+    lot: Number(p.lot || 0.1),
+    entry: Number(p.entry || 0),
+    exitPrice: Number(p.exitPrice || 0),
+    slPips: Number(p.slPips || 20),
+    tpPips: Number(p.tpPips || 30),
+    pips: Number(p.pips || 0),
+    score: Number(p.score || 75),
+    r: Number(p.r || 0),
+    profitUsd: Number(p.profitUsd || 0),
+    closeReason: p.closeReason || "MT5_CLOSED",
+  });
+
+  saveState(db);
+  res.json({ ok: true });
+});
+
+// 5. Import Hasil Backtest JSON dari MT5 Strategy Tester
+app.post("/api/import-backtest", (req, res) => {
+  const { trades, replaceExisting } = req.body || {};
+  if (!Array.isArray(trades) || !trades.length) {
+    return res.status(400).json({ ok: false, message: "Format data backtest kosong atau tidak valid." });
+  }
+
+  const normalized = trades.map((t) => ({
+    date: t.date || getTodayIsoWib(),
+    time: t.time || "12:00",
+    timeframe: String(t.timeframe || "M5").toUpperCase(),
+    side: t.side || "BUY",
+    lot: Number(t.lot || 0.1),
+    entry: Number(t.entry || 0),
+    exitPrice: Number(t.exitPrice || 0),
+    slPips: Number(t.slPips || 20),
+    tpPips: Number(t.tpPips || 30),
+    pips: Number(t.pips || 0),
+    score: Number(t.score || 75),
+    r: Number(t.r || 0),
+    profitUsd: Number(t.profitUsd || 0),
+    closeReason: "MT5_BACKTEST",
+  }));
+
+  if (replaceExisting) {
+    db.journal = normalized;
+  } else {
+    db.journal = [...normalized, ...db.journal];
+  }
+
+  saveState(db);
+  res.json({ ok: true, importedCount: normalized.length, state: db });
+});
+
+// ---------- ENDPOINT WEBSITE FRONTEND ----------
 
 app.post("/api/login", (req, res) => {
   const { email, password } = req.body || {};
@@ -327,7 +491,7 @@ app.post("/api/login", (req, res) => {
 app.get("/api/state", async (req, res) => {
   const tf = String(req.query.tf || "5");
   const bars = await getLiveBars(tf);
-  const livePrice = bars.length ? bars[bars.length - 1].close : lastLivePrice;
+  const livePrice = lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 0;
 
   if (livePrice > 0) {
     monitorPositionsWithLivePrice(livePrice);
@@ -337,6 +501,7 @@ app.get("/api/state", async (req, res) => {
   res.json({
     ok: true,
     serverTimeWib: getNowTimeWib(),
+    mt5Connected: Date.now() - lastMt5TickAt < 20000,
     livePrice,
     bars,
     marketCondition: getMarketCondition(bars),
@@ -375,7 +540,7 @@ app.post("/api/trade/manual", async (req, res) => {
   const { action, timeframe } = req.body || {};
   const tfLabel = timeframe || "M5";
   const bars = await getLiveBars("5");
-  const currentPrice = bars.length ? bars[bars.length - 1].close : lastLivePrice || 3650.0;
+  const currentPrice = lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 3650.0;
   const slPips = 22.0;
   const lot = calculateLotSize(slPips);
 
@@ -411,6 +576,7 @@ app.post("/api/trade/manual", async (req, res) => {
 
   db.openPositions.unshift({
     id: `MAN-${Date.now().toString().slice(-4)}`,
+    source: "WEB",
     timeframe: tfLabel,
     side: action,
     pair: "XAU/USD",
@@ -434,7 +600,7 @@ app.post("/api/trade/manual", async (req, res) => {
 app.post("/api/trade/close", async (req, res) => {
   const { id } = req.body || {};
   const bars = await getLiveBars("5");
-  const currentPrice = bars.length ? bars[bars.length - 1].close : lastLivePrice;
+  const currentPrice = lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 0;
 
   const toClose = id === "ALL" ? [...db.openPositions] : db.openPositions.filter((p) => p.id === id);
   db.openPositions = id === "ALL" ? [] : db.openPositions.filter((p) => p.id !== id);
@@ -473,7 +639,6 @@ app.post("/api/trade/close", async (req, res) => {
   res.json({ ok: true, state: db });
 });
 
-// Webhook untuk hybrid.js (Kirim Evaluasi AI & Sinyal Otomatis per Timeframe)
 app.post("/api/ai-signal", (req, res) => {
   const payload = req.body || {};
   const tfLabel = String(payload.timeframe || "M5").toUpperCase();
@@ -485,7 +650,6 @@ app.post("/api/ai-signal", (req, res) => {
     updatedAt: new Date().toISOString(),
   };
 
-  // Jika sinyal di-skip / tidak valid oleh AI, catat ke jurnal sebagai "tidak dihitung"
   if (payload.decision === "SKIP" || payload.side === "SKIP") {
     db.journal.unshift({
       date: getTodayIsoWib(),
@@ -503,42 +667,10 @@ app.post("/api/ai-signal", (req, res) => {
     });
   }
 
-  if (db.isAutoExec && !db.isPaused && payload.decision === "EXECUTE" && (payload.side === "BUY" || payload.side === "SELL")) {
-    const entry = Number(payload.price || lastLivePrice);
-    const slPips = Number(payload.slPips || 22.0);
-    const dist = slPips / 10;
-    const sl = payload.side === "BUY" ? Number((entry - dist).toFixed(2)) : Number((entry + dist).toFixed(2));
-    const tp =
-      payload.side === "BUY"
-        ? Number((entry + dist * db.riskConfig.rrTarget).toFixed(2))
-        : Number((entry - dist * db.riskConfig.rrTarget).toFixed(2));
-    const lot = calculateLotSize(slPips);
-
-    if (db.openPositions.length < db.riskConfig.maxOpenTrades) {
-      db.openPositions.unshift({
-        id: `AUTO-${Date.now().toString().slice(-4)}`,
-        timeframe: tfLabel,
-        side: payload.side,
-        pair: "XAU/USD",
-        lot,
-        entry,
-        currentPrice: entry,
-        slOriginal: sl,
-        slCurrent: sl,
-        tp,
-        isLocked: false,
-        floatingR: 0,
-        floatingUsd: 0,
-        score: payload.score || 75,
-        lockStatus: `Auto • Lock (+${db.riskConfig.lockTriggerR}R → +${db.riskConfig.lockSecureR}R)`,
-      });
-    }
-  }
-
   saveState(db);
   res.json({ ok: true, state: db });
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`[AI TERMINAL] Backend API berjalan di http://0.0.0.0:${PORT}`);
+  console.log(`[AI TERMINAL] Backend API & MT5 Bridge berjalan di http://0.0.0.0:${PORT}`);
 });

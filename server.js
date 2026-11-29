@@ -1,697 +1,480 @@
-import fs from "node:fs";
-import http from "node:http";
-import { runEngine } from "./engine.js";
-import { runScalp } from "./scalp.js";
-import { runHybrid } from "./hybrid.js";
-import { fetchClosedBars, labelOf } from "./data.js";
-import { makeExecutor } from "./executor.js";
+const express = require("express");
+const cors = require("cors");
+const fs = require("fs");
+const path = require("path");
+const https = require("https");
 
-const {
-  PAIRS = "twelvedata:XAU/USD",
-  STRATEGIES = "hybrid,scalp",
-  SMC_TF = "15",
-  SCALP_TF = "5",
-  EXECUTION = "paper",
-  AUTO_EXECUTE = "true",      // AI langsung mengeksekusi jika skor >= MIN_AI_SCORE
-  MIN_AI_SCORE = "50",
-  SIGNAL_TTL_MIN = "10",
-  GEMINI_API_KEY,
-  GEMINI_MODEL = "gemini-3.1-flash-lite-preview",
-  AI_FILTER = "true",
-  MAX_PER_DAY = "200",
-  JOURNAL_FILE = "./journal.csv",
-  STATE_FILE = "./state.json",
-  PORT = "3000",
-  ALLOWED_ORIGIN = "*",       // Isi domain website jika sudah live, misal: "https://domainanda.com"
-} = process.env;
+const app = express();
+const PORT = process.env.PORT || 3000;
+const STATE_FILE = path.join(__dirname, "terminal-state.json");
 
-if (AI_FILTER === "true" && !GEMINI_API_KEY) {
-  console.error("AI_FILTER=true membutuhkan GEMINI_API_KEY dari Google AI Studio");
-  process.exit(1);
-}
+// Kredensial Akses Terminal
+const TERMINAL_EMAIL = "jessicantik@gmail.com";
+const TERMINAL_PASSWORD = "jessicantik";
 
-let executor;
-try {
-  executor = makeExecutor(EXECUTION);
-} catch (e) {
-  console.error(e.message);
-  process.exit(1);
-}
+app.use(cors());
+app.use(express.json());
+app.use(express.static(__dirname)); // Melayani index.html, style.css, app.js langsung dari VPS
 
-const STRATS = {
-  smc:    { label: "SMC",              tf: Number(SMC_TF),   run: runEngine, hasZones: true },
-  scalp:  { label: "FOREX SCALPING",   tf: Number(SCALP_TF), run: runScalp,  hasZones: false },
-  hybrid: { label: "HYBRID LIQUIDITY", tf: Number(SCALP_TF), run: runHybrid, hasZones: false },
+// ---------- STATE DEFAULT (DIPAKAI SAAT PERTAMA KALI JALAN) ----------
+const DEFAULT_STATE = {
+  isAutoExec: true,
+  isPaused: false,
+  initialBalance: 10000,
+  balance: 10000,
+  currentSpreadPips: 1.8,
+  riskConfig: {
+    lotMode: "risk_percent",
+    fixedLot: 0.10,
+    riskPercent: 1.0,
+    maxLot: 0.50,
+    rrTarget: 1.5,
+    slBufferAtr: 0.15,
+    ddGuardEnabled: true,
+    maxDailyLossR: 3.0,
+    maxDailyLossPct: 3.0,
+    maxConsecLoss: 3,
+    maxOpenTrades: 2,
+    profitLockEnabled: true,
+    lockTriggerR: 0.6,
+    lockSecureR: 0.3,
+  },
+  sessionConfig: {
+    enabled: true,
+    asia: false,
+    london: true,
+    newYork: true,
+    customStartWib: "14:00",
+    customEndWib: "23:30",
+    spreadGuardEnabled: true,
+    maxSpreadPips: 3.5,
+  },
+  newsConfig: {
+    enabled: true,
+    beforeMin: 30,
+    afterMin: 30,
+    events: [
+      { time: "19:30", currency: "USD", title: "Core PCE Price Index m/m", impact: "HIGH" },
+      { time: "21:00", currency: "USD", title: "ISM Manufacturing PMI", impact: "HIGH" },
+    ],
+  },
+  aiEvaluation: {
+    score: 68,
+    decision: "CAUTION",
+    setupType: "REVERSAL SETUP",
+    side: "BUY",
+    price: 0,
+    trend: "Valid",
+    sweep: "Confirmed",
+    reasons: [
+      "+ Menunggu sinkronisasi candle live dari feed market VPS.",
+      "+ Guard harian, filter sesi, dan spread aktif memantau.",
+    ],
+    updatedAt: new Date().toISOString(),
+  },
+  openPositions: [],
+  journal: [],
 };
-const tfName = (m) => (m === 60 ? "H1" : `M${m}`);
-const ttlMs = Number(SIGNAL_TTL_MIN) * 60_000;
-const jobs = [];
 
-for (const spec of PAIRS.split(",").map((s) => s.trim()).filter(Boolean)) {
-  for (const key of STRATEGIES.split(",").map((s) => s.trim()).filter(Boolean)) {
-    if (!STRATS[key]) {
-      console.error(`Strategi tidak dikenal: "${key}" (pakai hybrid / scalp / smc)`);
-      process.exit(1);
-    }
-    jobs.push({ spec, key, pair: labelOf(spec), ...STRATS[key] });
-  }
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// ---------- State Global Bot & Web Dashboard ----------
-let dayKey = "";
-let dayCount = 0;
-let isPaused = false;
-let isAutoExec = AUTO_EXECUTE === "true";
-let minScore = Number(MIN_AI_SCORE);
-
-let latestBars = [];
-let latestIndicators = { price: "-", ema20: "-", ema50: "-", atr14: "-" };
-let latestAiEval = null;
-let pendingSignal = null;
-const sseClients = new Set();
-
-function broadcast(event, data) {
-  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of sseClients) {
-    try {
-      res.write(payload);
-    } catch {
-      sseClients.delete(res);
-    }
-  }
-}
-
-function aiBudgetOk() {
-  const today = new Date().toISOString().slice(0, 10);
-  if (today !== dayKey) {
-    dayKey = today;
-    dayCount = 0;
-  }
-  return dayCount < Number(MAX_PER_DAY);
-}
-
-function calcIndicatorsForAI(bars) {
-  if (!bars || bars.length < 50) {
-    return { price: "-", ema20: "-", ema50: "-", atr14: "-" };
-  }
-  const closes = bars.map((b) => b.c);
-  const ema = (arr, p) => {
-    const k = 2 / (p + 1);
-    let cur = arr.slice(0, p).reduce((a, b) => a + b, 0) / p;
-    for (let i = p; i < arr.length; i++) cur = arr[i] * k + cur * (1 - k);
-    return cur;
-  };
-  let atrSum = 0;
-  for (let i = bars.length - 14; i < bars.length; i++) {
-    const tr = Math.max(
-      bars[i].h - bars[i].l,
-      Math.abs(bars[i].h - bars[i - 1].c),
-      Math.abs(bars[i].l - bars[i - 1].c)
-    );
-    atrSum += tr;
-  }
-  return {
-    price: bars[bars.length - 1].c.toFixed(2),
-    ema20: ema(closes, 20).toFixed(2),
-    ema50: ema(closes, 50).toFixed(2),
-    atr14: (atrSum / 14).toFixed(2),
-  };
-}
-
-// ---------- Gemini AI Evaluator ----------
-async function analyzeWithGemini(job, signal, recentBars) {
-  dayCount++;
-  const wibTime = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta" });
-  const ind = calcIndicatorsForAI(recentBars);
-
-  const candlesSummary = recentBars
-    .slice(-30)
-    .map((b) => `${new Date(b.t).toISOString().slice(11, 16)} O:${b.o} H:${b.h} L:${b.l} C:${b.c}`)
-    .join("\n");
-
-  const prompt = `
-Kamu adalah Validator Setup Price Action & Likuiditas Institusional untuk ${job.pair}.
-Fokus analisismu adalah Model Hybrid EMA20 + Likuiditas ICT/SMC.
-Kamu bertindak sebagai evaluator yang objektif, disiplin, dan berbasis bukti nyata (evidence).
-WAJIB: Tulis seluruh isi reasons_for, reasons_against, warnings, dan summary dalam Bahasa Indonesia yang jelas, padat, dan natural untuk trader.
-
-KONTEKS PASAR:
-Waktu saat ini: ${wibTime} WIB
-Pair: ${job.pair}
-Timeframe: ${tfName(job.tf)}
-Strategi: ${job.label}
-Arah kandidat: ${signal.side}
-Entry awal: ${signal.entry}
-SL awal: ${signal.sl}
-TP1 awal: ${signal.tp1}
-Alasan teknikal awal: ${signal.reason}
-
-INDIKATOR TEKNIKAL (Terhitung):
-EMA 20: ${ind.ema20}
-EMA 50: ${ind.ema50}
-ATR (14): ${ind.atr14}
-
-DATA HARGA:
-30 candle terakhir (UTC):
-${candlesSummary}
-
-KERANGKA EVALUASI:
-1. TREN & KONTEKS PASAR: Evaluasi arah tren berdasarkan EMA20 (${ind.ema20}), EMA50 (${ind.ema50}), dan 30 candle terakhir.
-2. ANALISA LIKUIDITAS: Cari Equal Highs/Lows, Swing High/Low, BSL/SSL, dan konfirmasi Liquidity Sweep / Reclaim.
-3. DISPLACEMENT & STRUKTUR PASAR: Evaluasi dorongan candle terhadap ATR14 (${ind.atr14}) serta konfirmasi MSS / CHoCH / BOS.
-4. LOKASI ENTRY & RISIKO: Periksa apakah entry segar, SL logis, dan tidak melawan momentum besar.
-5. PENILAIAN SKOR (0-100):
-  - Trend alignment (0-20), Liquidity quality (0-20), Structure confirmation (0-20), Displacement (0-15), Entry location (0-15), Volatility & session (0-10).
-6. ATURAN KEPUTUSAN:
-  - APPROVE: Skor >= 75, arah didukung bukti kuat.
-  - CAUTION: Skor 50-74, setup layak dengan catatan risiko terukur.
-  - REJECT: Skor < 50, ada kontradiksi fatal atau setup lemah.
-  - WAIT_CONFIRMATION: Sinyal awal terlihat tapi struktur belum lengkap.
-  - INSUFFICIENT_DATA: Data tidak cukup.
-
-NILAI PARAMETER STANDAR:
-- trend_alignment: "Strong" | "Valid" | "Weak" | "Unknown"
-- pullback_quality: "Optimal" | "Good" | "Shallow" | "Late" | "Invalid" | "Unknown"
-- volatility: "Low" | "Normal" | "High" | "Unknown"
-- news_risk: "Low" | "Moderate" | "High" | "Unknown"
-
-Balas HANYA dengan JSON valid sesuai schema tanpa Markdown.`;
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
-  const payloadBody = {
-    contents: [{ parts: [{ text: prompt }] }],
-    generationConfig: {
-      temperature: 0.2,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: "OBJECT",
-        properties: {
-          decision: {
-            type: "STRING",
-            enum: ["APPROVE", "CAUTION", "REJECT", "WAIT_CONFIRMATION", "INSUFFICIENT_DATA"],
-          },
-          score: { type: "INTEGER" },
-          setup_type: { type: "STRING", enum: ["REVERSAL", "CONTINUATION", "UNKNOWN"] },
-          trend_alignment: { type: "STRING", enum: ["Strong", "Valid", "Weak", "Unknown"] },
-          pullback_quality: {
-            type: "STRING",
-            enum: ["Optimal", "Good", "Shallow", "Late", "Invalid", "Unknown"],
-          },
-          volatility: { type: "STRING", enum: ["Low", "Normal", "High", "Unknown"] },
-          news_risk: { type: "STRING", enum: ["Low", "Moderate", "High", "Unknown"] },
-          liquidity_sweep: {
-            type: "STRING",
-            enum: ["Confirmed", "Possible", "Not_detected", "Unknown"],
-          },
-          displacement: { type: "STRING", enum: ["Bullish", "Bearish", "Weak", "None", "Unknown"] },
-          structure_confirmation: {
-            type: "STRING",
-            enum: ["Bullish_MSS", "Bearish_MSS", "BOS", "None", "Unknown"],
-          },
-          poi_quality: { type: "STRING", enum: ["Strong", "Valid", "Weak", "None", "Unknown"] },
-          entry_status: { type: "STRING", enum: ["Valid", "Early", "Late", "Invalid", "Unknown"] },
-          rr_valid: { type: "BOOLEAN" },
-          reasons_for: { type: "ARRAY", items: { type: "STRING" } },
-          reasons_against: { type: "ARRAY", items: { type: "STRING" } },
-          warnings: { type: "ARRAY", items: { type: "STRING" } },
-          summary: { type: "STRING" },
-        },
-        required: [
-          "decision", "score", "setup_type", "trend_alignment", "pullback_quality",
-          "volatility", "news_risk", "liquidity_sweep", "displacement",
-          "structure_confirmation", "poi_quality", "entry_status", "rr_valid",
-          "reasons_for", "reasons_against", "warnings", "summary",
-        ],
-      },
-    },
-  };
-
-  let res;
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    res = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payloadBody),
-    });
-    if (res.status !== 503) break;
-    await sleep(3000);
-  }
-
-  if (!res.ok) throw new Error(`Gemini API ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const data = await res.json();
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!rawText) throw new Error("Respon Gemini kosong");
-  return JSON.parse(rawText);
-}
-
-// ---------- Jurnal CSV ----------
-const COLS = [
-  "id", "waktu", "ts", "strategi", "pair", "tf", "side",
-  "entry", "sl", "tp1", "tp2", "rr1", "rr2", "status", "hasil_r", "aksi", "catatan",
-];
-const esc = (v) => String(v ?? "").replace(/[,\r\n]+/g, " ").trim();
-
-// Konversi selisih harga ke pips (XAU/USD: 1 pip = 0.10 | Forex mayor: 1 pip = 0.0001)
-function calcPips(pair, priceA, priceB) {
-  const diff = Math.abs(Number(priceA) - Number(priceB));
-  if (Number.isNaN(diff)) return 0;
-  const p = String(pair).toUpperCase();
-  const mult = p.includes("XAU") || p.includes("GOLD") ? 10 : p.includes("JPY") ? 100 : 10000;
-  return Math.round(diff * mult * 10) / 10;
-}
-
-function readJournal() {
-  if (!fs.existsSync(JOURNAL_FILE)) return [];
-  const lines = fs.readFileSync(JOURNAL_FILE, "utf8").split("\n").filter(Boolean);
-  if (lines[0] !== COLS.join(",")) {
-    fs.renameSync(JOURNAL_FILE, JOURNAL_FILE.replace(/\.csv$/, "") + `.lama-${Date.now()}.csv`);
-    return [];
-  }
-  return lines.slice(1).map((l) => {
-    const c = l.split(",");
-    const row = Object.fromEntries(COLS.map((k, i) => [k, c[i] ?? ""]));
-    row.sl_pips = calcPips(row.pair, row.entry, row.sl);
-    row.tp_pips = calcPips(row.pair, row.entry, row.tp1);
-    const scoreMatch = String(row.catatan || "").match(/(\d+)\/100/);
-    row.score = scoreMatch ? scoreMatch[1] : "-";
-    return row;
-  });
-}
-
-function writeJournal(rows) {
-  const out = [COLS.join(","), ...rows.map((r) => COLS.map((k) => esc(r[k])).join(","))].join("\n") + "\n";
-  fs.writeFileSync(JOURNAL_FILE, out);
-}
-
-function updateRow(id, fn) {
-  const rows = readJournal();
-  const row = rows.find((r) => r.id === id);
-  if (!row) return null;
-  fn(row);
-  writeJournal(rows);
-  return row;
-}
-
-function summarize(rows) {
-  const closed = rows.filter((r) => r.status === "SL" || r.status === "TP1" || r.status === "EXPIRED");
-  const wins = closed.filter((r) => Number(r.hasil_r || 0) > 0).length;
-  return {
-    closed: closed.length,
-    wins,
-    losses: closed.length - wins,
-    open: rows.filter((r) => r.status === "OPEN").length,
-    winRate: closed.length ? (wins / closed.length) * 100 : 0,
-    totalR: closed.reduce((s, r) => s + Number(r.hasil_r || 0), 0),
-  };
-}
-
-function getDashboardSnapshot() {
-  const rows = readJournal();
-  const aiRows = rows.filter((r) => r.aksi === "DIAMBIL");
-  const s = summarize(aiRows);
-
-  return {
-    config: {
-      pair: jobs[0]?.pair || "XAU/USD",
-      strategies: jobs.map((j) => j.label),
-      isPaused,
-      isAutoExec,
-      minScore,
-      dayCount,
-      maxPerDay: Number(MAX_PER_DAY),
-      marketClosed: marketClosed(),
-    },
-    indicators: latestIndicators,
-    bars: latestBars.slice(-90),
-    aiEval: latestAiEval,
-    pendingSignal,
-    stats: {
-      totalExecuted: aiRows.length,
-      closed: s.closed,
-      wins: s.wins,
-      losses: s.losses,
-      open: s.open,
-      winRate: Math.round(s.winRate),
-      totalR: Number(s.totalR.toFixed(2)),
-    },
-    openPositions: aiRows.filter((r) => r.status === "OPEN").reverse(),
-    history: rows.slice(-40).reverse(),
-  };
-}
-
-// ---------- Penanganan Sinyal Baru & Broadcast ke Website ----------
-async function handleSignal(job, e, bars, isTest = false) {
-  if (isPaused && !isTest) {
-    console.log(`[PAUSED] Sinyal ${e.id} dilewati karena bot sedang di-pause.`);
-    return;
-  }
-  if (readJournal().some((r) => r.id === e.id)) return;
-  const tf = tfName(job.tf);
-  const stale = !isTest && Date.now() - (e.time + job.tf * 60_000) > ttlMs;
-  if (stale) return;
-
-  const side = e.side;
-  const entry = e.entry;
-  const sl = e.sl;
-  const tp = e.tp1;
-  let reason = e.reason;
-  let aiDecisionTag = "";
-  let aiScore = 70;
-  let aiApproved = true;
-
-  if (AI_FILTER === "true" && aiBudgetOk()) {
-    try {
-      const ai = await analyzeWithGemini(job, e, bars);
-      reason = ai.summary || reason;
-      aiScore = ai.score;
-      aiDecisionTag = `[${ai.decision} ${ai.score}/100] `;
-      aiApproved = ai.score >= minScore && ai.decision !== "REJECT";
-
-      latestAiEval = {
-        ...ai,
-        pair: job.pair,
-        tf,
-        side,
-        entry,
-        sl,
-        tp,
-        time: new Date().toISOString(),
-      };
-    } catch (err) {
-      console.error("Gemini gagal, fallback ke sinyal teknikal murni:", err.message);
-    }
-  }
-
-  let aksiStatus = "MENUNGGU";
-  if (isAutoExec) {
-    pendingSignal = null;
-    if (aiApproved) {
-      try {
-        await executor.open({ pair: job.pair, entry, sl, tp1: tp }, side);
-        aksiStatus = "DIAMBIL";
-      } catch (err) {
-        aksiStatus = "GAGAL";
-        console.error("Gagal eksekusi order:", err.message);
-      }
-    } else {
-      aksiStatus = "SKIP";
-    }
-  } else {
-    pendingSignal = {
-      id: e.id,
-      pair: job.pair,
-      tf,
-      side,
-      entry,
-      sl,
-      tp,
-      reason,
-      score: aiScore,
-    };
-  }
-
-  const rows = readJournal();
-  rows.push({
-    id: e.id,
-    waktu: new Date(e.time + job.tf * 60_000).toLocaleString("sv-SE", { timeZone: "Asia/Jakarta" }),
-    ts: e.time + job.tf * 60_000,
-    strategi: job.label,
-    pair: job.pair,
-    tf,
-    side,
-    entry: Number(entry).toFixed(Math.abs(entry) < 20 ? 5 : 2),
-    sl: Number(sl).toFixed(Math.abs(sl) < 20 ? 5 : 2),
-    tp1: Number(tp).toFixed(Math.abs(tp) < 20 ? 5 : 2),
-    tp2: Number(tp).toFixed(Math.abs(tp) < 20 ? 5 : 2),
-    rr1: String(e.rr1),
-    rr2: String(e.rr1),
-    status: "OPEN",
-    hasil_r: "",
-    aksi: aksiStatus,
-    catatan: `${aiDecisionTag}${reason}`,
-  });
-  writeJournal(rows);
-  broadcast("update", getDashboardSnapshot());
-  console.log(`Sinyal diproses (${aksiStatus}):`, e.id);
-}
-
-// ---------- Hasil Sinyal & Trailing Stop ----------
-async function handleResult(e) {
-  const row = updateRow(e.id, (r) => {
-    if (r.status !== "OPEN") return;
-    r.status = e.outcome;
-    r.hasil_r = String(e.r ?? 0);
-  });
-  if (!row) return;
-
-  broadcast("update", getDashboardSnapshot());
-  console.log(`Hasil sinyal (${e.outcome}):`, e.id, `(${e.r ?? 0}R)`);
-}
-
-// ---------- Jadwal & Pemantauan Candle ----------
-async function sweepExpired() {
-  const now = Date.now();
-  const expired = readJournal().filter((r) => r.aksi === "MENUNGGU" && now - Number(r.ts) > ttlMs);
-  for (const r of expired) {
-    updateRow(r.id, (x) => { x.aksi = "TIDAK DIJAWAB"; });
-  }
-  if (expired.length) {
-    pendingSignal = null;
-    broadcast("update", getDashboardSnapshot());
-  }
-}
-
-const loadState = () => { try { return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch { return {}; } };
-const saveState = (s) => fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
-
-function marketClosed(d = new Date()) {
-  const day = d.getUTCDay();
-  const h = d.getUTCHours();
-  return day === 6 || (day === 0 && h < 21) || (day === 5 && h >= 22);
-}
-
-async function processJob(job, attempt = 1) {
-  const tfMs = job.tf * 60_000;
-  const bars = await fetchClosedBars(job.spec, job.tf, process.env);
-
-  latestBars = bars;
-  latestIndicators = calcIndicatorsForAI(bars);
-
-  const lastBar = bars[bars.length - 1].t;
-  const stateKey = `${job.spec}|${job.key}`;
-  const state = loadState();
-
-  const expected = Math.floor(Date.now() / tfMs) * tfMs - tfMs;
-  if (lastBar < expected && attempt === 1 && !marketClosed()) {
-    await sleep(25_000);
-    return processJob(job, 2);
-  }
-
-  if (state[stateKey] == null) {
-    state[stateKey] = lastBar;
-    saveState(state);
-    broadcast("update", getDashboardSnapshot());
-    console.log(`[${job.pair} ${job.label}] baseline di ${new Date(lastBar).toISOString()}`);
-    return;
-  }
-
-  const prefix = `${job.pair}-${job.key}-${job.tf}`;
-  const events = job
-    .run(bars)
-    .map((e) => ({ ...e, id: e.id.replace("{PAIR}", prefix) }))
-    .filter((e) => e.time > state[stateKey])
-    .sort((a, b) => a.time - b.time);
-
-  for (const e of events) {
-    if (e.type === "signal") await handleSignal(job, e, bars);
-    else await handleResult(e);
-  }
-
-  state[stateKey] = lastBar;
-  saveState(state);
-  broadcast("update", getDashboardSnapshot());
-  const wib = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta" });
-  console.log(`[${wib} WIB] Cek ${job.pair} ${job.label} | Candle: ${new Date(lastBar).toISOString()} | Event baru: ${events.length}`);
-}
-
-let queue = Promise.resolve();
-function cycle(tf) {
-  queue = queue.then(async () => {
-    await sweepExpired().catch(() => {});
-    if (marketClosed()) return;
-    for (const job of jobs.filter((j) => j.tf === tf)) {
-      try { await processJob(job); } catch (e) { console.error(`[${job.pair} ${job.label}] gagal: ${e.message}`); }
-      await sleep(8000);
-    }
-  });
-  return queue;
-}
-
-function scheduleNext(tf) {
-  const tfMs = tf * 60_000;
-  const now = Date.now();
-  const next = Math.floor(now / tfMs) * tfMs + tfMs + 10_000;
-  setTimeout(async () => { await cycle(tf); scheduleNext(tf); }, next - now);
-}
-
-async function initInitialChartData() {
+// ---------- PERSISTENCE: LOAD & SAVE KE DISK VPS ----------
+function loadState() {
   try {
-    const job = jobs[0];
-    if (job) {
-      const bars = await fetchClosedBars(job.spec, job.tf, process.env);
-      latestBars = bars;
-      latestIndicators = calcIndicatorsForAI(bars);
+    if (fs.existsSync(STATE_FILE)) {
+      const raw = fs.readFileSync(STATE_FILE, "utf8");
+      const parsed = JSON.parse(raw);
+      return {
+        ...DEFAULT_STATE,
+        ...parsed,
+        riskConfig: { ...DEFAULT_STATE.riskConfig, ...(parsed.riskConfig || {}) },
+        sessionConfig: { ...DEFAULT_STATE.sessionConfig, ...(parsed.sessionConfig || {}) },
+        newsConfig: { ...DEFAULT_STATE.newsConfig, ...(parsed.newsConfig || {}) },
+        aiEvaluation: { ...DEFAULT_STATE.aiEvaluation, ...(parsed.aiEvaluation || {}) },
+      };
     }
-  } catch (e) {
-    console.error("Gagal memuat candle awal:", e.message);
+  } catch (err) {
+    console.error("[STATE] Gagal membaca terminal-state.json:", err.message);
+  }
+  saveState(DEFAULT_STATE);
+  return JSON.parse(JSON.stringify(DEFAULT_STATE));
+}
+
+function saveState(stateObj) {
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify(stateObj, null, 2), "utf8");
+  } catch (err) {
+    console.error("[STATE] Gagal menyimpan terminal-state.json:", err.message);
   }
 }
 
-// ---------- HTTP & API Server untuk Website Frontend ----------
-function readJsonBody(req) {
-  return new Promise((resolve) => {
-    let body = "";
-    req.on("data", (chunk) => (body += chunk));
-    req.on("end", () => {
-      try { resolve(JSON.parse(body || "{}")); } catch { resolve({}); }
-    });
+let db = loadState();
+
+// ---------- HELPER WAKTU WIB & PERHITUNGAN ----------
+function getTodayIsoWib() {
+  return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
+}
+
+function getNowTimeWib() {
+  return new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false }).slice(0, 5);
+}
+
+function calculateLotSize(slPips) {
+  const cfg = db.riskConfig;
+  if (cfg.lotMode === "fixed_lot") return Number(Number(cfg.fixedLot).toFixed(2));
+  const riskMoney = db.balance * (cfg.riskPercent / 100);
+  let rawLot = slPips > 0 ? riskMoney / (slPips * 10) : cfg.fixedLot;
+  rawLot = Math.min(rawLot, cfg.maxLot);
+  return Number(Math.max(0.01, rawLot).toFixed(2));
+}
+
+// ---------- LIVE MARKET DATA XAU/USD (CACHE + FEED) ----------
+const candleCache = {}; // key: tf ("1", "5", "15", "60", "240") -> { fetchedAt, bars }
+let lastLivePrice = 0;
+
+function fetchYahooCandles(symbol, interval, range) {
+  return new Promise((resolve, reject) => {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${range}`;
+    https
+      .get(url, { headers: { "User-Agent": "Mozilla/5.0" } }, (res) => {
+        let data = "";
+        res.on("data", (chunk) => (data += chunk));
+        res.on("end", () => {
+          try {
+            const json = JSON.parse(data);
+            const result = json.chart?.result?.[0];
+            if (!result || !result.timestamp) return reject(new Error("Data kosong"));
+            const timestamps = result.timestamp;
+            const quote = result.indicators.quote[0];
+            const bars = [];
+            for (let i = 0; i < timestamps.length; i++) {
+              if (
+                quote.open[i] != null &&
+                quote.high[i] != null &&
+                quote.low[i] != null &&
+                quote.close[i] != null
+              ) {
+                bars.push({
+                  time: timestamps[i],
+                  open: Number(quote.open[i].toFixed(2)),
+                  high: Number(quote.high[i].toFixed(2)),
+                  low: Number(quote.low[i].toFixed(2)),
+                  close: Number(quote.close[i].toFixed(2)),
+                });
+              }
+            }
+            if (!bars.length) return reject(new Error("Bar kosong"));
+            resolve(bars);
+          } catch (e) {
+            reject(e);
+          }
+        });
+      })
+      .on("error", reject);
   });
 }
 
-function setCors(res) {
-  res.setHeader("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+async function getLiveBars(tf = "5") {
+  const tfMap = {
+    "1": { interval: "1m", range: "1d" },
+    "5": { interval: "5m", range: "2d" },
+    "15": { interval: "15m", range: "5d" },
+    "60": { interval: "60m", range: "1mo" },
+    "240": { interval: "1h", range: "3mo" },
+  };
+  const cfg = tfMap[tf] || tfMap["5"];
+  const now = Date.now();
+
+  if (candleCache[tf] && now - candleCache[tf].fetchedAt < 8000) {
+    return candleCache[tf].bars;
+  }
+
+  try {
+    let bars;
+    try {
+      bars = await fetchYahooCandles("XAUUSD=X", cfg.interval, cfg.range);
+    } catch {
+      bars = await fetchYahooCandles("GC=F", cfg.interval, cfg.range);
+    }
+    const sliced = bars.slice(-100);
+    candleCache[tf] = { fetchedAt: now, bars: sliced };
+    lastLivePrice = sliced[sliced.length - 1].close;
+    return sliced;
+  } catch (err) {
+    console.warn("[MARKET] Menggunakan cache terakhir:", err.message);
+    return candleCache[tf]?.bars || [];
+  }
 }
 
-http.createServer(async (req, res) => {
-  setCors(res);
+// ---------- MESIN MONITOR POSISI AKTIF (PROFITLOCK + TP/SL LIVE) ----------
+function monitorPositionsWithLivePrice(currentPrice) {
+  if (!currentPrice || !db.openPositions.length) return;
+  let stateChanged = false;
+  const remaining = [];
 
-  if (req.method === "OPTIONS") {
-    res.writeHead(204);
-    res.end();
-    return;
-  }
+  for (const pos of db.openPositions) {
+    const isBuy = pos.side === "BUY";
+    const slDist = Math.abs(pos.entry - pos.slOriginal);
+    const currentMove = isBuy ? currentPrice - pos.entry : pos.entry - currentPrice;
+    const currentR = slDist > 0 ? currentMove / slDist : 0;
 
-  const url = new URL(req.url, `http://${req.headers.host}`);
+    pos.currentPrice = currentPrice;
+    pos.floatingR = Number(currentR.toFixed(2));
+    const slPips = slDist * 10;
+    pos.floatingUsd = Number((currentR * slPips * pos.lot * 10).toFixed(2));
 
-  // 1. Stream Real-Time SSE untuk Website
-  if (url.pathname === "/api/stream") {
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-    });
-    res.write(`event: update\ndata: ${JSON.stringify(getDashboardSnapshot())}\n\n`);
-    sseClients.add(res);
-    req.on("close", () => sseClients.delete(res));
-    return;
-  }
-
-  // 2. Endpoint JSON State
-  if (url.pathname === "/api/state" && req.method === "GET") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(getDashboardSnapshot()));
-    return;
-  }
-
-  // 3. Kontrol Auto-Execute & Pause dari Website
-  if (url.pathname === "/api/control" && req.method === "POST") {
-    const body = await readJsonBody(req);
-    if (typeof body.isAutoExec === "boolean") isAutoExec = body.isAutoExec;
-    if (typeof body.isPaused === "boolean") isPaused = body.isPaused;
-    if (body.minScore) minScore = Number(body.minScore);
-    broadcast("update", getDashboardSnapshot());
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true }));
-    return;
-  }
-
-  // 4. Eksekusi Order Manual dari Website
-  if (url.pathname === "/api/order" && req.method === "POST") {
-    const { id, action } = await readJsonBody(req);
-    const row = readJournal().find((r) => r.id === id);
-    if (row && row.aksi === "MENUNGGU") {
-      if (action === "SKIP") {
-        updateRow(id, (r) => { r.aksi = "SKIP"; });
-      } else if (action === "BUY" || action === "SELL") {
-        await executor.open(row, action);
-        updateRow(id, (r) => { r.aksi = "DIAMBIL"; r.side = action; });
-      }
-      pendingSignal = null;
-      broadcast("update", getDashboardSnapshot());
+    // 1. Cek ProfitLock Otomatis
+    if (db.riskConfig.profitLockEnabled && currentR >= db.riskConfig.lockTriggerR && !pos.isLocked) {
+      const lockDist = slDist * db.riskConfig.lockSecureR;
+      pos.slCurrent = isBuy
+        ? Number((pos.entry + lockDist).toFixed(2))
+        : Number((pos.entry - lockDist).toFixed(2));
+      pos.isLocked = true;
+      pos.lockStatus = `ProfitLock +${db.riskConfig.lockSecureR}R Secured`;
+      stateChanged = true;
     }
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true }));
-    return;
-  }
 
-  // 5. Tombol Tes Sinyal AI dari Website
-  if (url.pathname === "/api/simulate" && req.method === "POST") {
-    const job = jobs[0];
-    if (!latestBars.length) await initInitialChartData();
-    const last = latestBars[latestBars.length - 1] || { t: Date.now(), c: 3650.0 };
-    const side = Math.random() > 0.45 ? "BUY" : "SELL";
-    const entry = last.c;
-    const sl = side === "BUY" ? Number((entry - 3.0).toFixed(2)) : Number((entry + 3.0).toFixed(2));
-    const tp1 = side === "BUY" ? Number((entry + 4.5).toFixed(2)) : Number((entry - 4.5).toFixed(2));
+    // 2. Cek Eksekusi TP atau SL
+    const hitTp = isBuy ? currentPrice >= pos.tp : currentPrice <= pos.tp;
+    const hitSl = isBuy ? currentPrice <= pos.slCurrent : currentPrice >= pos.slCurrent;
 
-    await handleSignal(job, {
-      id: `SIM-${Date.now()}`,
-      time: last.t,
-      side,
-      entry,
-      sl,
-      tp1,
-      rr1: 1.5,
-      reason: `Simulasi ${side} Liquidity Sweep + Displacement MSS di ${side === "BUY" ? "atas" : "bawah"} EMA20`,
-    }, latestBars, true);
+    if (hitTp || hitSl) {
+      const exitPrice = hitTp ? pos.tp : pos.slCurrent;
+      const realizedMove = isBuy ? exitPrice - pos.entry : pos.entry - exitPrice;
+      const realizedR = slDist > 0 ? Number((realizedMove / slDist).toFixed(2)) : 0;
+      const tpPips = Number((Math.abs(pos.tp - pos.entry) * 10).toFixed(1));
+      const profitUsd = Number((realizedR * Number(slPips.toFixed(1)) * pos.lot * 10).toFixed(2));
 
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true }));
-    return;
-  }
-
-  // 6. Reset Jurnal dari Website
-  if (url.pathname === "/api/reset" && req.method === "POST") {
-    if (fs.existsSync(JOURNAL_FILE)) {
-      fs.renameSync(JOURNAL_FILE, JOURNAL_FILE.replace(/\.csv$/, "") + `-arsip-${Date.now()}.csv`);
+      db.balance = Number((db.balance + profitUsd).toFixed(2));
+      db.journal.unshift({
+        date: getTodayIsoWib(),
+        time: getNowTimeWib(),
+        side: pos.side,
+        lot: pos.lot,
+        entry: pos.entry,
+        exitPrice,
+        slPips: Number(slPips.toFixed(1)),
+        tpPips,
+        score: pos.score || db.aiEvaluation.score || 70,
+        r: realizedR,
+        profitUsd,
+        closeReason: hitTp ? "TP_HIT" : pos.isLocked ? "PROFIT_LOCK_HIT" : "SL_HIT",
+      });
+      stateChanged = true;
+    } else {
+      remaining.push(pos);
     }
-    writeJournal([]);
-    latestAiEval = null;
-    pendingSignal = null;
-    broadcast("update", getDashboardSnapshot());
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true }));
-    return;
   }
 
-  // 7. Unduh File CSV Jurnal
-  if (url.pathname === "/api/journal.csv") {
-    const csv = fs.existsSync(JOURNAL_FILE) ? fs.readFileSync(JOURNAL_FILE, "utf8") : COLS.join(",") + "\n";
-    res.writeHead(200, {
-      "Content-Type": "text/csv",
-      "Content-Disposition": 'attachment; filename="journal-ai-trading.csv"',
+  if (stateChanged) {
+    db.openPositions = remaining;
+    saveState(db);
+  }
+}
+
+// ---------- REST API ENDPOINTS ----------
+
+// 1. Login Verifikasi
+app.post("/api/login", (req, res) => {
+  const { email, password } = req.body || {};
+  if (
+    String(email || "").trim().toLowerCase() === TERMINAL_EMAIL.toLowerCase() &&
+    String(password || "") === TERMINAL_PASSWORD
+  ) {
+    return res.json({ ok: true, token: "vps-session-valid" });
+  }
+  return res.status(401).json({ ok: false, message: "Email atau password tidak valid." });
+});
+
+// 2. Ambil Semua State + Live Candles
+app.get("/api/state", async (req, res) => {
+  const tf = String(req.query.tf || "5");
+  const bars = await getLiveBars(tf);
+  const livePrice = bars.length ? bars[bars.length - 1].close : lastLivePrice;
+
+  if (livePrice > 0) {
+    monitorPositionsWithLivePrice(livePrice);
+    if (!db.aiEvaluation.price) db.aiEvaluation.price = livePrice;
+  }
+
+  res.json({
+    ok: true,
+    serverTimeWib: getNowTimeWib(),
+    livePrice,
+    bars,
+    state: db,
+  });
+});
+
+// 3. Simpan Pengaturan Permanen (Risk, Session, News, Modal Awal)
+app.post("/api/settings", (req, res) => {
+  const { riskConfig, sessionConfig, newsConfig, initialBalance, currentSpreadPips } = req.body || {};
+
+  if (typeof initialBalance === "number" && initialBalance > 0) {
+    const diff = initialBalance - db.initialBalance;
+    db.initialBalance = initialBalance;
+    db.balance = Number((db.balance + diff).toFixed(2));
+  }
+  if (typeof currentSpreadPips === "number" && currentSpreadPips > 0) {
+    db.currentSpreadPips = currentSpreadPips;
+  }
+  if (riskConfig) db.riskConfig = { ...db.riskConfig, ...riskConfig };
+  if (sessionConfig) db.sessionConfig = { ...db.sessionConfig, ...sessionConfig };
+  if (newsConfig) db.newsConfig = { ...db.newsConfig, ...newsConfig };
+
+  saveState(db);
+  res.json({ ok: true, state: db });
+});
+
+// 4. Toggle Mode AUTO/MANUAL & PAUSE/RESUME
+app.post("/api/mode", (req, res) => {
+  const { isAutoExec, isPaused } = req.body || {};
+  if (typeof isAutoExec === "boolean") db.isAutoExec = isAutoExec;
+  if (typeof isPaused === "boolean") db.isPaused = isPaused;
+  saveState(db);
+  res.json({ ok: true, state: db });
+});
+
+// 5. Eksekusi Manual dari Web (BUY / SELL / SKIP)
+app.post("/api/trade/manual", async (req, res) => {
+  const { action } = req.body || {};
+  const bars = await getLiveBars("5");
+  const currentPrice = bars.length ? bars[bars.length - 1].close : lastLivePrice || 3650.0;
+  const slPips = 22.0;
+  const lot = calculateLotSize(slPips);
+
+  if (action === "SKIP") {
+    db.journal.unshift({
+      date: getTodayIsoWib(),
+      time: getNowTimeWib(),
+      side: "SKIP",
+      lot: 0,
+      entry: currentPrice,
+      slPips: 0,
+      tpPips: 0,
+      score: db.aiEvaluation.score || 68,
+      r: 0,
+      profitUsd: 0,
     });
-    res.end(csv);
-    return;
+    saveState(db);
+    return res.json({ ok: true, state: db });
   }
 
-  // Default Healthcheck
-  res.writeHead(200, { "content-type": "application/json" });
-  res.end(JSON.stringify({
-    status: "Web Trading Engine Aktif",
-    autoExecute: isAutoExec,
-    webClients: sseClients.size,
-  }));
-}).listen(Number(PORT), "0.0.0.0", () => console.log(`Web API Server berjalan di port ${PORT}`));
+  if (action !== "BUY" && action !== "SELL") {
+    return res.status(400).json({ ok: false, message: "Aksi tidak valid." });
+  }
 
-await initInitialChartData();
+  const dist = slPips / 10;
+  const sl = action === "BUY" ? Number((currentPrice - dist).toFixed(2)) : Number((currentPrice + dist).toFixed(2));
+  const tp =
+    action === "BUY"
+      ? Number((currentPrice + dist * db.riskConfig.rrTarget).toFixed(2))
+      : Number((currentPrice - dist * db.riskConfig.rrTarget).toFixed(2));
 
-const tfs = [...new Set(jobs.map((j) => j.tf))];
-console.log(`Gemini Auto-Trading Engine aktif (Web-Only). Strategi: ${jobs.map((j) => j.label).join(", ")}`);
+  db.openPositions.unshift({
+    id: `MAN-${Date.now().toString().slice(-4)}`,
+    side: action,
+    pair: "XAU/USD",
+    lot,
+    entry: currentPrice,
+    currentPrice,
+    slOriginal: sl,
+    slCurrent: sl,
+    tp,
+    isLocked: false,
+    floatingR: 0,
+    floatingUsd: 0,
+    score: db.aiEvaluation.score || 68,
+    lockStatus: `Manual • Lock (+${db.riskConfig.lockTriggerR}R → +${db.riskConfig.lockSecureR}R)`,
+  });
 
-setInterval(() => sweepExpired().catch(() => {}), 60_000);
-for (const tf of tfs) { await cycle(tf); scheduleNext(tf); }
+  saveState(db);
+  res.json({ ok: true, state: db });
+});
+
+// 6. Tutup Posisi Aktif Secara Manual (Close / Close All)
+app.post("/api/trade/close", async (req, res) => {
+  const { id } = req.body || {}; // jika id === "ALL", tutup semua
+  const bars = await getLiveBars("5");
+  const currentPrice = bars.length ? bars[bars.length - 1].close : lastLivePrice;
+
+  const toClose = id === "ALL" ? [...db.openPositions] : db.openPositions.filter((p) => p.id === id);
+  db.openPositions = id === "ALL" ? [] : db.openPositions.filter((p) => p.id !== id);
+
+  for (const pos of toClose) {
+    const exitPrice = currentPrice || pos.entry;
+    const isBuy = pos.side === "BUY";
+    const slDist = Math.abs(pos.entry - pos.slOriginal);
+    const realizedMove = isBuy ? exitPrice - pos.entry : pos.entry - exitPrice;
+    const realizedR = slDist > 0 ? Number((realizedMove / slDist).toFixed(2)) : 0;
+    const slPips = Number((slDist * 10).toFixed(1));
+    const tpPips = Number((Math.abs(pos.tp - pos.entry) * 10).toFixed(1));
+    const profitUsd = Number((realizedR * slPips * pos.lot * 10).toFixed(2));
+
+    db.balance = Number((db.balance + profitUsd).toFixed(2));
+    db.journal.unshift({
+      date: getTodayIsoWib(),
+      time: getNowTimeWib(),
+      side: pos.side,
+      lot: pos.lot,
+      entry: pos.entry,
+      exitPrice,
+      slPips,
+      tpPips,
+      score: pos.score || 70,
+      r: realizedR,
+      profitUsd,
+      closeReason: "MANUAL_CLOSE",
+    });
+  }
+
+  saveState(db);
+  res.json({ ok: true, state: db });
+});
+
+// 7. Endpoint Webhook untuk hybrid.js (Kirim Evaluasi AI & Sinyal Otomatis)
+app.post("/api/ai-signal", (req, res) => {
+  const payload = req.body || {};
+  db.aiEvaluation = {
+    ...db.aiEvaluation,
+    ...payload,
+    updatedAt: new Date().toISOString(),
+  };
+
+  // Jika mode AUTO aktif, tidak PAUSE, dan AI memutuskan EXECUTE
+  if (db.isAutoExec && !db.isPaused && payload.decision === "EXECUTE" && (payload.side === "BUY" || payload.side === "SELL")) {
+    const entry = Number(payload.price || lastLivePrice);
+    const slPips = Number(payload.slPips || 22.0);
+    const dist = slPips / 10;
+    const sl = payload.side === "BUY" ? Number((entry - dist).toFixed(2)) : Number((entry + dist).toFixed(2));
+    const tp =
+      payload.side === "BUY"
+        ? Number((entry + dist * db.riskConfig.rrTarget).toFixed(2))
+        : Number((entry - dist * db.riskConfig.rrTarget).toFixed(2));
+    const lot = calculateLotSize(slPips);
+
+    if (db.openPositions.length < db.riskConfig.maxOpenTrades) {
+      db.openPositions.unshift({
+        id: `AUTO-${Date.now().toString().slice(-4)}`,
+        side: payload.side,
+        pair: "XAU/USD",
+        lot,
+        entry,
+        currentPrice: entry,
+        slOriginal: sl,
+        slCurrent: sl,
+        tp,
+        isLocked: false,
+        floatingR: 0,
+        floatingUsd: 0,
+        score: payload.score || 75,
+        lockStatus: `Auto • Lock (+${db.riskConfig.lockTriggerR}R → +${db.riskConfig.lockSecureR}R)`,
+      });
+    }
+  }
+
+  saveState(db);
+  res.json({ ok: true, state: db });
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`[AI TERMINAL] Server berjalan di http://0.0.0.0:${PORT}`);
+});

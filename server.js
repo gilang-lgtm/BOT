@@ -1,5 +1,4 @@
-import express from "express";
-import cors from "cors";
+import http from "http";
 import fs from "fs";
 import path from "path";
 import https from "https";
@@ -8,26 +7,22 @@ import { fileURLToPath } from "url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const STATE_FILE = path.join(__dirname, "terminal-state.json");
 
 const TERMINAL_EMAIL = "jessicantik@gmail.com";
 const TERMINAL_PASSWORD = "jessicantik";
 
-// Middleware CORS & JSON Parser
-app.use(
-  cors({
-    origin: "*",
-    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-  })
-);
-app.use(express.json({ limit: "10mb" }));
-app.use(express.urlencoded({ extended: true }));
-
-// Sajikan file statis jika frontend berada di folder yang sama
-app.use(express.static(__dirname));
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+};
 
 // Default State Awal Terminal
 const DEFAULT_STATE = {
@@ -122,6 +117,33 @@ function loadState() {
 }
 
 let db = loadState();
+
+// ---------- HELPER HTTP & PARSER ----------
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(payload));
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 10 * 1024 * 1024) {
+        req.destroy();
+      }
+    });
+    req.on("end", () => {
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        resolve({});
+      }
+    });
+    req.on("error", () => resolve({}));
+  });
+}
 
 // ---------- HELPER WAKTU WIB & KALKULASI ----------
 function getTodayIsoWib() {
@@ -288,7 +310,6 @@ function monitorPositionsWithLivePrice(currentPrice) {
     const slPips = slDist * 10;
     pos.floatingUsd = Number((currentR * slPips * pos.lot * 10).toFixed(2));
 
-    // Posisi asli dari MT5 dikelola langsung oleh EA di MT5
     if (pos.source === "MT5") {
       remaining.push(pos);
       continue;
@@ -348,400 +369,439 @@ function monitorPositionsWithLivePrice(currentPrice) {
   }
 }
 
-// ---------- HEALTH CHECK CONTAINER ----------
-app.get("/", (req, res) => {
-  const indexPath = path.join(__dirname, "index.html");
-  if (fs.existsSync(indexPath)) {
-    return res.sendFile(indexPath);
-  }
-  return res.json({
-    ok: true,
-    service: "AI Trading Terminal & MT5 Bridge",
-    status: "RUNNING",
-    mt5Connected: Date.now() - lastMt5TickAt < 20000,
-    serverTimeWib: getNowTimeWib(),
-  });
-});
+// ---------- HTTP SERVER & ROUTER NATIVE NODE.JS ----------
+const server = http.createServer(async (req, res) => {
+  // CORS Headers untuk akses lintas domain (Website & MT5)
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
 
-app.get("/health", (req, res) => {
-  res.json({ ok: true, status: "HEALTHY" });
-});
-
-// ---------- ENDPOINT METATRADER 5 (REAL-TIME BRIDGE) ----------
-
-app.post("/api/mt5/heartbeat", (req, res) => {
-  const { livePrice, spreadPips, balance, syncBalance } = req.body || {};
-  if (typeof livePrice === "number" && livePrice > 0) {
-    lastLivePrice = livePrice;
-    lastMt5TickAt = Date.now();
-    monitorPositionsWithLivePrice(livePrice);
-  }
-  if (typeof spreadPips === "number" && spreadPips >= 0) {
-    db.currentSpreadPips = Number(spreadPips.toFixed(1));
-  }
-  if (syncBalance && typeof balance === "number" && balance > 0) {
-    db.balance = Number(balance.toFixed(2));
-  }
-  res.json({ ok: true });
-});
-
-app.post("/api/mt5/signal", (req, res) => {
-  const p = req.body || {};
-  const tfLabel = String(p.timeframe || "M5").toUpperCase();
-
-  db.aiEvaluation = {
-    ...db.aiEvaluation,
-    timeframe: tfLabel,
-    score: Number(p.score || 70),
-    decision: p.decision || "EXECUTE",
-    setupType: "HYBRID SMC (MT5)",
-    side: p.side || "BUY",
-    price: Number(p.price || lastLivePrice),
-    trend: p.trend || "Valid",
-    sweep: p.sweep || "Confirmed",
-    reasons: Array.isArray(p.reasons) ? p.reasons : ["+ Sinyal langsung dari MetaTrader 5"],
-    updatedAt: new Date().toISOString(),
-  };
-
-  if (p.decision === "SKIP" || p.side === "SKIP") {
-    db.journal.unshift({
-      date: getTodayIsoWib(),
-      time: getNowTimeWib(),
-      timeframe: tfLabel,
-      side: "SKIP",
-      lot: 0,
-      entry: Number(p.price || lastLivePrice),
-      slPips: 0,
-      tpPips: 0,
-      pips: 0,
-      score: Number(p.score || 55),
-      r: 0,
-      profitUsd: 0,
-    });
-    saveState(db);
-    return res.json({ ok: true });
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
   }
 
-  if (p.decision === "EXECUTE" && (p.side === "BUY" || p.side === "SELL")) {
-    const id = String(p.ticket || `MT5-${Date.now().toString().slice(-5)}`);
-    const exists = db.openPositions.some((pos) => String(pos.id) === id);
-    if (!exists) {
-      db.openPositions.unshift({
-        id,
-        source: "MT5",
+  const urlObj = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  const pathname = urlObj.pathname;
+
+  try {
+    // 1. Health Check & Root
+    if (req.method === "GET" && pathname === "/health") {
+      return sendJson(res, 200, { ok: true, status: "HEALTHY" });
+    }
+
+    if (req.method === "GET" && pathname === "/") {
+      const indexPath = path.join(__dirname, "index.html");
+      if (fs.existsSync(indexPath)) {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        return fs.createReadStream(indexPath).pipe(res);
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        service: "AI Trading Terminal & MT5 Bridge (Zero-Dependency)",
+        status: "RUNNING",
+        mt5Connected: Date.now() - lastMt5TickAt < 20000,
+        serverTimeWib: getNowTimeWib(),
+      });
+    }
+
+    // 2. Endpoint MT5 Heartbeat
+    if (req.method === "POST" && pathname === "/api/mt5/heartbeat") {
+      const { livePrice, spreadPips, balance, syncBalance } = await readJsonBody(req);
+      if (typeof livePrice === "number" && livePrice > 0) {
+        lastLivePrice = livePrice;
+        lastMt5TickAt = Date.now();
+        monitorPositionsWithLivePrice(livePrice);
+      }
+      if (typeof spreadPips === "number" && spreadPips >= 0) {
+        db.currentSpreadPips = Number(spreadPips.toFixed(1));
+      }
+      if (syncBalance && typeof balance === "number" && balance > 0) {
+        db.balance = Number(balance.toFixed(2));
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // 3. Endpoint MT5 Signal & Order
+    if (req.method === "POST" && pathname === "/api/mt5/signal") {
+      const p = await readJsonBody(req);
+      const tfLabel = String(p.timeframe || "M5").toUpperCase();
+
+      db.aiEvaluation = {
+        ...db.aiEvaluation,
         timeframe: tfLabel,
-        side: p.side,
-        pair: "XAU/USD",
+        score: Number(p.score || 70),
+        decision: p.decision || "EXECUTE",
+        setupType: "HYBRID SMC (MT5)",
+        side: p.side || "BUY",
+        price: Number(p.price || lastLivePrice),
+        trend: p.trend || "Valid",
+        sweep: p.sweep || "Confirmed",
+        reasons: Array.isArray(p.reasons) ? p.reasons : ["+ Sinyal langsung dari MetaTrader 5"],
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (p.decision === "SKIP" || p.side === "SKIP") {
+        db.journal.unshift({
+          date: getTodayIsoWib(),
+          time: getNowTimeWib(),
+          timeframe: tfLabel,
+          side: "SKIP",
+          lot: 0,
+          entry: Number(p.price || lastLivePrice),
+          slPips: 0,
+          tpPips: 0,
+          pips: 0,
+          score: Number(p.score || 55),
+          r: 0,
+          profitUsd: 0,
+        });
+        saveState(db);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (p.decision === "EXECUTE" && (p.side === "BUY" || p.side === "SELL")) {
+        const id = String(p.ticket || `MT5-${Date.now().toString().slice(-5)}`);
+        const exists = db.openPositions.some((pos) => String(pos.id) === id);
+        if (!exists) {
+          db.openPositions.unshift({
+            id,
+            source: "MT5",
+            timeframe: tfLabel,
+            side: p.side,
+            pair: "XAU/USD",
+            lot: Number(p.lot || 0.1),
+            entry: Number(p.price || lastLivePrice),
+            currentPrice: Number(p.price || lastLivePrice),
+            slOriginal: Number(p.sl || 0),
+            slCurrent: Number(p.sl || 0),
+            tp: Number(p.tp || 0),
+            isLocked: false,
+            floatingR: 0,
+            floatingUsd: 0,
+            score: Number(p.score || 75),
+            lockStatus: `MT5 Live • Lock (+${db.riskConfig.lockTriggerR}R -> +${db.riskConfig.lockSecureR}R)`,
+          });
+        }
+      }
+
+      saveState(db);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // 4. Endpoint MT5 ProfitLock
+    if (req.method === "POST" && pathname === "/api/mt5/trade-locked") {
+      const { ticket, slCurrent, lockSecureR } = await readJsonBody(req);
+      const id = String(ticket || "");
+      const pos = db.openPositions.find((p) => String(p.id) === id);
+      if (pos) {
+        if (typeof slCurrent === "number" && slCurrent > 0) pos.slCurrent = slCurrent;
+        pos.isLocked = true;
+        pos.lockStatus = `MT5 ProfitLock +${lockSecureR ?? db.riskConfig.lockSecureR}R Secured`;
+        saveState(db);
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // 5. Endpoint MT5 Trade Closed
+    if (req.method === "POST" && pathname === "/api/mt5/trade-closed") {
+      const p = await readJsonBody(req);
+      const id = String(p.ticket || "");
+
+      db.openPositions = db.openPositions.filter((pos) => String(pos.id) !== id);
+
+      if (typeof p.balance === "number" && p.balance > 0) {
+        db.balance = Number(p.balance.toFixed(2));
+      } else if (typeof p.profitUsd === "number") {
+        db.balance = Number((db.balance + p.profitUsd).toFixed(2));
+      }
+
+      db.journal.unshift({
+        date: getTodayIsoWib(),
+        time: getNowTimeWib(),
+        timeframe: String(p.timeframe || "M5").toUpperCase(),
+        side: p.side || "BUY",
         lot: Number(p.lot || 0.1),
-        entry: Number(p.price || lastLivePrice),
-        currentPrice: Number(p.price || lastLivePrice),
-        slOriginal: Number(p.sl || 0),
-        slCurrent: Number(p.sl || 0),
-        tp: Number(p.tp || 0),
+        entry: Number(p.entry || 0),
+        exitPrice: Number(p.exitPrice || 0),
+        slPips: Number(p.slPips || 20),
+        tpPips: Number(p.tpPips || 30),
+        pips: Number(p.pips || 0),
+        score: Number(p.score || 75),
+        r: Number(p.r || 0),
+        profitUsd: Number(p.profitUsd || 0),
+        closeReason: p.closeReason || "MT5_CLOSED",
+      });
+
+      saveState(db);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // 6. Endpoint Import Backtest MT5
+    if (req.method === "POST" && pathname === "/api/import-backtest") {
+      const { trades, replaceExisting } = await readJsonBody(req);
+      if (!Array.isArray(trades) || !trades.length) {
+        return sendJson(res, 400, {
+          ok: false,
+          message: "Format data backtest kosong atau tidak valid.",
+        });
+      }
+
+      const normalized = trades.map((t) => ({
+        date: t.date || getTodayIsoWib(),
+        time: t.time || "12:00",
+        timeframe: String(t.timeframe || "M5").toUpperCase(),
+        side: t.side || "BUY",
+        lot: Number(t.lot || 0.1),
+        entry: Number(t.entry || 0),
+        exitPrice: Number(t.exitPrice || 0),
+        slPips: Number(t.slPips || 20),
+        tpPips: Number(t.tpPips || 30),
+        pips: Number(t.pips || 0),
+        score: Number(t.score || 75),
+        r: Number(t.r || 0),
+        profitUsd: Number(t.profitUsd || 0),
+        closeReason: "MT5_BACKTEST",
+      }));
+
+      db.journal = replaceExisting ? normalized : [...normalized, ...db.journal];
+      saveState(db);
+      return sendJson(res, 200, { ok: true, importedCount: normalized.length, state: db });
+    }
+
+    // 7. Endpoint Login Website
+    if (req.method === "POST" && pathname === "/api/login") {
+      const { email, password } = await readJsonBody(req);
+      if (
+        String(email || "").trim().toLowerCase() === TERMINAL_EMAIL.toLowerCase() &&
+        String(password || "") === TERMINAL_PASSWORD
+      ) {
+        return sendJson(res, 200, { ok: true, token: "vps-session-valid" });
+      }
+      return sendJson(res, 401, { ok: false, message: "Email atau password tidak valid." });
+    }
+
+    // 8. Endpoint State Website
+    if (req.method === "GET" && pathname === "/api/state") {
+      const tf = String(urlObj.searchParams.get("tf") || "5");
+      const bars = await getLiveBars(tf);
+      const livePrice =
+        lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 0;
+
+      if (livePrice > 0) {
+        monitorPositionsWithLivePrice(livePrice);
+        if (!db.aiEvaluation.price) db.aiEvaluation.price = livePrice;
+      }
+
+      return sendJson(res, 200, {
+        ok: true,
+        serverTimeWib: getNowTimeWib(),
+        mt5Connected: Date.now() - lastMt5TickAt < 20000,
+        livePrice,
+        bars,
+        marketCondition: getMarketCondition(bars),
+        state: db,
+      });
+    }
+
+    // 9. Endpoint Simpan Pengaturan
+    if (req.method === "POST" && pathname === "/api/settings") {
+      const { riskConfig, sessionConfig, newsConfig, initialBalance, currentSpreadPips } =
+        await readJsonBody(req);
+
+      if (typeof initialBalance === "number" && initialBalance > 0) {
+        const diff = initialBalance - db.initialBalance;
+        db.initialBalance = initialBalance;
+        db.balance = Number((db.balance + diff).toFixed(2));
+      }
+      if (typeof currentSpreadPips === "number" && currentSpreadPips > 0) {
+        db.currentSpreadPips = currentSpreadPips;
+      }
+      if (riskConfig) db.riskConfig = { ...db.riskConfig, ...riskConfig };
+      if (sessionConfig) db.sessionConfig = { ...db.sessionConfig, ...sessionConfig };
+      if (newsConfig) db.newsConfig = { ...db.newsConfig, ...newsConfig };
+
+      saveState(db);
+      return sendJson(res, 200, { ok: true, state: db });
+    }
+
+    // 10. Endpoint Mode Auto / Pause
+    if (req.method === "POST" && pathname === "/api/mode") {
+      const { isAutoExec, isPaused } = await readJsonBody(req);
+      if (typeof isAutoExec === "boolean") db.isAutoExec = isAutoExec;
+      if (typeof isPaused === "boolean") db.isPaused = isPaused;
+      saveState(db);
+      return sendJson(res, 200, { ok: true, state: db });
+    }
+
+    // 11. Endpoint Order Manual Website
+    if (req.method === "POST" && pathname === "/api/trade/manual") {
+      const { action, timeframe } = await readJsonBody(req);
+      const tfLabel = timeframe || "M5";
+      const bars = await getLiveBars("5");
+      const currentPrice =
+        lastLivePrice > 0
+          ? lastLivePrice
+          : bars.length
+          ? bars[bars.length - 1].close
+          : 3650.0;
+      const slPips = 22.0;
+      const lot = calculateLotSize(slPips);
+
+      if (action === "SKIP") {
+        db.journal.unshift({
+          date: getTodayIsoWib(),
+          time: getNowTimeWib(),
+          timeframe: tfLabel,
+          side: "SKIP",
+          lot: 0,
+          entry: currentPrice,
+          slPips: 0,
+          tpPips: 0,
+          pips: 0,
+          score: db.aiEvaluation.score || 68,
+          r: 0,
+          profitUsd: 0,
+        });
+        saveState(db);
+        return sendJson(res, 200, { ok: true, state: db });
+      }
+
+      if (action !== "BUY" && action !== "SELL") {
+        return sendJson(res, 400, { ok: false, message: "Aksi tidak valid." });
+      }
+
+      const dist = slPips / 10;
+      const sl =
+        action === "BUY"
+          ? Number((currentPrice - dist).toFixed(2))
+          : Number((currentPrice + dist).toFixed(2));
+      const tp =
+        action === "BUY"
+          ? Number((currentPrice + dist * db.riskConfig.rrTarget).toFixed(2))
+          : Number((currentPrice - dist * db.riskConfig.rrTarget).toFixed(2));
+
+      db.openPositions.unshift({
+        id: `MAN-${Date.now().toString().slice(-4)}`,
+        source: "WEB",
+        timeframe: tfLabel,
+        side: action,
+        pair: "XAU/USD",
+        lot,
+        entry: currentPrice,
+        currentPrice,
+        slOriginal: sl,
+        slCurrent: sl,
+        tp,
         isLocked: false,
         floatingR: 0,
         floatingUsd: 0,
-        score: Number(p.score || 75),
-        lockStatus: `MT5 Live • Lock (+${db.riskConfig.lockTriggerR}R -> +${db.riskConfig.lockSecureR}R)`,
+        score: db.aiEvaluation.score || 68,
+        lockStatus: `Manual • Lock (+${db.riskConfig.lockTriggerR}R -> +${db.riskConfig.lockSecureR}R)`,
       });
+
+      saveState(db);
+      return sendJson(res, 200, { ok: true, state: db });
     }
-  }
 
-  saveState(db);
-  res.json({ ok: true });
+    // 12. Endpoint Tutup Posisi Manual
+    if (req.method === "POST" && pathname === "/api/trade/close") {
+      const { id } = await readJsonBody(req);
+      const bars = await getLiveBars("5");
+      const currentPrice =
+        lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 0;
+
+      const toClose =
+        id === "ALL" ? [...db.openPositions] : db.openPositions.filter((p) => p.id === id);
+      db.openPositions =
+        id === "ALL" ? [] : db.openPositions.filter((p) => p.id !== id);
+
+      for (const pos of toClose) {
+        const exitPrice = currentPrice || pos.entry;
+        const isBuy = pos.side === "BUY";
+        const slDist = Math.abs(pos.entry - pos.slOriginal);
+        const realizedMove = isBuy ? exitPrice - pos.entry : pos.entry - exitPrice;
+        const realizedR = slDist > 0 ? Number((realizedMove / slDist).toFixed(2)) : 0;
+        const realizedPips = Number((realizedMove * 10).toFixed(1));
+        const slPips = Number((slDist * 10).toFixed(1));
+        const tpPips = Number((Math.abs(pos.tp - pos.entry) * 10).toFixed(1));
+        const profitUsd = Number((realizedR * slPips * pos.lot * 10).toFixed(2));
+
+        db.balance = Number((db.balance + profitUsd).toFixed(2));
+        db.journal.unshift({
+          date: getTodayIsoWib(),
+          time: getNowTimeWib(),
+          timeframe: pos.timeframe || "M5",
+          side: pos.side,
+          lot: pos.lot,
+          entry: pos.entry,
+          exitPrice,
+          slPips,
+          tpPips,
+          pips: realizedPips,
+          score: pos.score || 70,
+          r: realizedR,
+          profitUsd,
+          closeReason: "MANUAL_CLOSE",
+        });
+      }
+
+      saveState(db);
+      return sendJson(res, 200, { ok: true, state: db });
+    }
+
+    // 13. Endpoint AI Signal Umum
+    if (req.method === "POST" && pathname === "/api/ai-signal") {
+      const payload = await readJsonBody(req);
+      const tfLabel = String(payload.timeframe || "M5").toUpperCase();
+
+      db.aiEvaluation = {
+        ...db.aiEvaluation,
+        ...payload,
+        timeframe: tfLabel,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (payload.decision === "SKIP" || payload.side === "SKIP") {
+        db.journal.unshift({
+          date: getTodayIsoWib(),
+          time: getNowTimeWib(),
+          timeframe: tfLabel,
+          side: "SKIP",
+          lot: 0,
+          entry: Number(payload.price || lastLivePrice),
+          slPips: 0,
+          tpPips: 0,
+          pips: 0,
+          score: payload.score || 50,
+          r: 0,
+          profitUsd: 0,
+        });
+      }
+
+      saveState(db);
+      return sendJson(res, 200, { ok: true, state: db });
+    }
+
+    // 14. Sajikan File Statis Frontend Jika Ada
+    if (req.method === "GET") {
+      const safeRelPath = path.normalize(pathname).replace(/^(\.\.[\/\\])+/, "");
+      const filePath = path.join(__dirname, safeRelPath);
+      if (filePath.startsWith(__dirname) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        const ext = path.extname(filePath).toLowerCase();
+        res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
+        return fs.createReadStream(filePath).pipe(res);
+      }
+    }
+
+    return sendJson(res, 404, { ok: false, message: "Endpoint tidak ditemukan." });
+  } catch (err) {
+    console.error("[SERVER ERROR]", err);
+    return sendJson(res, 500, { ok: false, message: "Internal Server Error" });
+  }
 });
 
-app.post("/api/mt5/trade-locked", (req, res) => {
-  const { ticket, slCurrent, lockSecureR } = req.body || {};
-  const id = String(ticket || "");
-  const pos = db.openPositions.find((p) => String(p.id) === id);
-  if (pos) {
-    if (typeof slCurrent === "number" && slCurrent > 0) pos.slCurrent = slCurrent;
-    pos.isLocked = true;
-    pos.lockStatus = `MT5 ProfitLock +${lockSecureR ?? db.riskConfig.lockSecureR}R Secured`;
-    saveState(db);
-  }
-  res.json({ ok: true });
-});
-
-app.post("/api/mt5/trade-closed", (req, res) => {
-  const p = req.body || {};
-  const id = String(p.ticket || "");
-
-  db.openPositions = db.openPositions.filter((pos) => String(pos.id) !== id);
-
-  if (typeof p.balance === "number" && p.balance > 0) {
-    db.balance = Number(p.balance.toFixed(2));
-  } else if (typeof p.profitUsd === "number") {
-    db.balance = Number((db.balance + p.profitUsd).toFixed(2));
-  }
-
-  db.journal.unshift({
-    date: getTodayIsoWib(),
-    time: getNowTimeWib(),
-    timeframe: String(p.timeframe || "M5").toUpperCase(),
-    side: p.side || "BUY",
-    lot: Number(p.lot || 0.1),
-    entry: Number(p.entry || 0),
-    exitPrice: Number(p.exitPrice || 0),
-    slPips: Number(p.slPips || 20),
-    tpPips: Number(p.tpPips || 30),
-    pips: Number(p.pips || 0),
-    score: Number(p.score || 75),
-    r: Number(p.r || 0),
-    profitUsd: Number(p.profitUsd || 0),
-    closeReason: p.closeReason || "MT5_CLOSED",
-  });
-
-  saveState(db);
-  res.json({ ok: true });
-});
-
-app.post("/api/import-backtest", (req, res) => {
-  const { trades, replaceExisting } = req.body || {};
-  if (!Array.isArray(trades) || !trades.length) {
-    return res
-      .status(400)
-      .json({ ok: false, message: "Format data backtest kosong atau tidak valid." });
-  }
-
-  const normalized = trades.map((t) => ({
-    date: t.date || getTodayIsoWib(),
-    time: t.time || "12:00",
-    timeframe: String(t.timeframe || "M5").toUpperCase(),
-    side: t.side || "BUY",
-    lot: Number(t.lot || 0.1),
-    entry: Number(t.entry || 0),
-    exitPrice: Number(t.exitPrice || 0),
-    slPips: Number(t.slPips || 20),
-    tpPips: Number(t.tpPips || 30),
-    pips: Number(t.pips || 0),
-    score: Number(t.score || 75),
-    r: Number(t.r || 0),
-    profitUsd: Number(t.profitUsd || 0),
-    closeReason: "MT5_BACKTEST",
-  }));
-
-  if (replaceExisting) {
-    db.journal = normalized;
-  } else {
-    db.journal = [...normalized, ...db.journal];
-  }
-
-  saveState(db);
-  res.json({ ok: true, importedCount: normalized.length, state: db });
-});
-
-// ---------- ENDPOINT WEBSITE FRONTEND ----------
-
-app.post("/api/login", (req, res) => {
-  const { email, password } = req.body || {};
-  if (
-    String(email || "").trim().toLowerCase() === TERMINAL_EMAIL.toLowerCase() &&
-    String(password || "") === TERMINAL_PASSWORD
-  ) {
-    return res.json({ ok: true, token: "vps-session-valid" });
-  }
-  return res.status(401).json({ ok: false, message: "Email atau password tidak valid." });
-});
-
-app.get("/api/state", async (req, res) => {
-  const tf = String(req.query.tf || "5");
-  const bars = await getLiveBars(tf);
-  const livePrice =
-    lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 0;
-
-  if (livePrice > 0) {
-    monitorPositionsWithLivePrice(livePrice);
-    if (!db.aiEvaluation.price) db.aiEvaluation.price = livePrice;
-  }
-
-  res.json({
-    ok: true,
-    serverTimeWib: getNowTimeWib(),
-    mt5Connected: Date.now() - lastMt5TickAt < 20000,
-    livePrice,
-    bars,
-    marketCondition: getMarketCondition(bars),
-    state: db,
-  });
-});
-
-app.post("/api/settings", (req, res) => {
-  const { riskConfig, sessionConfig, newsConfig, initialBalance, currentSpreadPips } =
-    req.body || {};
-
-  if (typeof initialBalance === "number" && initialBalance > 0) {
-    const diff = initialBalance - db.initialBalance;
-    db.initialBalance = initialBalance;
-    db.balance = Number((db.balance + diff).toFixed(2));
-  }
-  if (typeof currentSpreadPips === "number" && currentSpreadPips > 0) {
-    db.currentSpreadPips = currentSpreadPips;
-  }
-  if (riskConfig) db.riskConfig = { ...db.riskConfig, ...riskConfig };
-  if (sessionConfig) db.sessionConfig = { ...db.sessionConfig, ...sessionConfig };
-  if (newsConfig) db.newsConfig = { ...db.newsConfig, ...newsConfig };
-
-  saveState(db);
-  res.json({ ok: true, state: db });
-});
-
-app.post("/api/mode", (req, res) => {
-  const { isAutoExec, isPaused } = req.body || {};
-  if (typeof isAutoExec === "boolean") db.isAutoExec = isAutoExec;
-  if (typeof isPaused === "boolean") db.isPaused = isPaused;
-  saveState(db);
-  res.json({ ok: true, state: db });
-});
-
-app.post("/api/trade/manual", async (req, res) => {
-  const { action, timeframe } = req.body || {};
-  const tfLabel = timeframe || "M5";
-  const bars = await getLiveBars("5");
-  const currentPrice =
-    lastLivePrice > 0
-      ? lastLivePrice
-      : bars.length
-      ? bars[bars.length - 1].close
-      : 3650.0;
-  const slPips = 22.0;
-  const lot = calculateLotSize(slPips);
-
-  if (action === "SKIP") {
-    db.journal.unshift({
-      date: getTodayIsoWib(),
-      time: getNowTimeWib(),
-      timeframe: tfLabel,
-      side: "SKIP",
-      lot: 0,
-      entry: currentPrice,
-      slPips: 0,
-      tpPips: 0,
-      pips: 0,
-      score: db.aiEvaluation.score || 68,
-      r: 0,
-      profitUsd: 0,
-    });
-    saveState(db);
-    return res.json({ ok: true, state: db });
-  }
-
-  if (action !== "BUY" && action !== "SELL") {
-    return res.status(400).json({ ok: false, message: "Aksi tidak valid." });
-  }
-
-  const dist = slPips / 10;
-  const sl =
-    action === "BUY"
-      ? Number((currentPrice - dist).toFixed(2))
-      : Number((currentPrice + dist).toFixed(2));
-  const tp =
-    action === "BUY"
-      ? Number((currentPrice + dist * db.riskConfig.rrTarget).toFixed(2))
-      : Number((currentPrice - dist * db.riskConfig.rrTarget).toFixed(2));
-
-  db.openPositions.unshift({
-    id: `MAN-${Date.now().toString().slice(-4)}`,
-    source: "WEB",
-    timeframe: tfLabel,
-    side: action,
-    pair: "XAU/USD",
-    lot,
-    entry: currentPrice,
-    currentPrice,
-    slOriginal: sl,
-    slCurrent: sl,
-    tp,
-    isLocked: false,
-    floatingR: 0,
-    floatingUsd: 0,
-    score: db.aiEvaluation.score || 68,
-    lockStatus: `Manual • Lock (+${db.riskConfig.lockTriggerR}R -> +${db.riskConfig.lockSecureR}R)`,
-  });
-
-  saveState(db);
-  res.json({ ok: true, state: db });
-});
-
-app.post("/api/trade/close", async (req, res) => {
-  const { id } = req.body || {};
-  const bars = await getLiveBars("5");
-  const currentPrice =
-    lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 0;
-
-  const toClose =
-    id === "ALL" ? [...db.openPositions] : db.openPositions.filter((p) => p.id === id);
-  db.openPositions =
-    id === "ALL" ? [] : db.openPositions.filter((p) => p.id !== id);
-
-  for (const pos of toClose) {
-    const exitPrice = currentPrice || pos.entry;
-    const isBuy = pos.side === "BUY";
-    const slDist = Math.abs(pos.entry - pos.slOriginal);
-    const realizedMove = isBuy ? exitPrice - pos.entry : pos.entry - exitPrice;
-    const realizedR = slDist > 0 ? Number((realizedMove / slDist).toFixed(2)) : 0;
-    const realizedPips = Number((realizedMove * 10).toFixed(1));
-    const slPips = Number((slDist * 10).toFixed(1));
-    const tpPips = Number((Math.abs(pos.tp - pos.entry) * 10).toFixed(1));
-    const profitUsd = Number((realizedR * slPips * pos.lot * 10).toFixed(2));
-
-    db.balance = Number((db.balance + profitUsd).toFixed(2));
-    db.journal.unshift({
-      date: getTodayIsoWib(),
-      time: getNowTimeWib(),
-      timeframe: pos.timeframe || "M5",
-      side: pos.side,
-      lot: pos.lot,
-      entry: pos.entry,
-      exitPrice,
-      slPips,
-      tpPips,
-      pips: realizedPips,
-      score: pos.score || 70,
-      r: realizedR,
-      profitUsd,
-      closeReason: "MANUAL_CLOSE",
-    });
-  }
-
-  saveState(db);
-  res.json({ ok: true, state: db });
-});
-
-app.post("/api/ai-signal", (req, res) => {
-  const payload = req.body || {};
-  const tfLabel = String(payload.timeframe || "M5").toUpperCase();
-
-  db.aiEvaluation = {
-    ...db.aiEvaluation,
-    ...payload,
-    timeframe: tfLabel,
-    updatedAt: new Date().toISOString(),
-  };
-
-  if (payload.decision === "SKIP" || payload.side === "SKIP") {
-    db.journal.unshift({
-      date: getTodayIsoWib(),
-      time: getNowTimeWib(),
-      timeframe: tfLabel,
-      side: "SKIP",
-      lot: 0,
-      entry: Number(payload.price || lastLivePrice),
-      slPips: 0,
-      tpPips: 0,
-      pips: 0,
-      score: payload.score || 50,
-      r: 0,
-      profitUsd: 0,
-    });
-  }
-
-  saveState(db);
-  res.json({ ok: true, state: db });
-});
-
-// Penanganan error global agar server tetap stabil
 process.on("uncaughtException", (err) => {
   console.error("[UNCAUGHT EXCEPTION]", err.message);
 });
@@ -750,6 +810,6 @@ process.on("unhandledRejection", (reason) => {
   console.error("[UNHANDLED REJECTION]", reason);
 });
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`[AI TERMINAL] Backend API & MT5 Bridge berjalan di http://0.0.0.0:${PORT}`);
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`[AI TERMINAL] Backend API & MT5 Bridge (Zero-Dependency) aktif di http://0.0.0.0:${PORT}`);
 });

@@ -1,8 +1,12 @@
-const express = require("express");
-const cors = require("cors");
-const fs = require("fs");
-const path = require("path");
-const https = require("https");
+import express from "express";
+import cors from "cors";
+import fs from "fs";
+import path from "path";
+import https from "https";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -251,7 +255,6 @@ function monitorPositionsWithLivePrice(currentPrice) {
     const slPips = slDist * 10;
     pos.floatingUsd = Number((currentR * slPips * pos.lot * 10).toFixed(2));
 
-    // Posisi dari MT5 dikelola & ditutup langsung oleh MT5 via /api/mt5/trade-closed
     if (pos.source === "MT5") {
       remaining.push(pos);
       continue;
@@ -309,7 +312,6 @@ function monitorPositionsWithLivePrice(currentPrice) {
 
 // ---------- ENDPOINT METATRADER 5 (REAL-TIME BRIDGE) ----------
 
-// 1. Heartbeat harga live, spread & saldo dari MT5
 app.post("/api/mt5/heartbeat", (req, res) => {
   const { livePrice, spreadPips, balance, syncBalance } = req.body || {};
   if (typeof livePrice === "number" && livePrice > 0) {
@@ -326,7 +328,6 @@ app.post("/api/mt5/heartbeat", (req, res) => {
   res.json({ ok: true });
 });
 
-// 2. Sinyal & Eksekusi Order Baru dari MT5
 app.post("/api/mt5/signal", (req, res) => {
   const p = req.body || {};
   const tfLabel = String(p.timeframe || "M5").toUpperCase();
@@ -384,7 +385,7 @@ app.post("/api/mt5/signal", (req, res) => {
         floatingR: 0,
         floatingUsd: 0,
         score: Number(p.score || 75),
-        lockStatus: `MT5 Live • Lock (+${db.riskConfig.lockTriggerR}R → +${db.riskConfig.lockSecureR}R)`,
+        lockStatus: `MT5 Live • Lock (+${db.riskConfig.lockTriggerR}R -> +${db.riskConfig.lockSecureR}R)`,
       });
     }
   }
@@ -393,7 +394,6 @@ app.post("/api/mt5/signal", (req, res) => {
   res.json({ ok: true });
 });
 
-// 3. Notifikasi ProfitLock Aktif dari MT5
 app.post("/api/mt5/trade-locked", (req, res) => {
   const { ticket, slCurrent, lockSecureR } = req.body || {};
   const id = String(ticket || "");
@@ -407,7 +407,6 @@ app.post("/api/mt5/trade-locked", (req, res) => {
   res.json({ ok: true });
 });
 
-// 4. Notifikasi Posisi Ditutup dari MT5 (TP / SL / ProfitLock / Manual)
 app.post("/api/mt5/trade-closed", (req, res) => {
   const p = req.body || {};
   const id = String(p.ticket || "");
@@ -441,7 +440,6 @@ app.post("/api/mt5/trade-closed", (req, res) => {
   res.json({ ok: true });
 });
 
-// 5. Import Hasil Backtest JSON dari MT5 Strategy Tester
 app.post("/api/import-backtest", (req, res) => {
   const { trades, replaceExisting } = req.body || {};
   if (!Array.isArray(trades) || !trades.length) {
@@ -590,7 +588,7 @@ app.post("/api/trade/manual", async (req, res) => {
     floatingR: 0,
     floatingUsd: 0,
     score: db.aiEvaluation.score || 68,
-    lockStatus: `Manual • Lock (+${db.riskConfig.lockTriggerR}R → +${db.riskConfig.lockSecureR}R)`,
+    lockStatus: `Manual • Lock (+${db.riskConfig.lockTriggerR}R -> +${db.riskConfig.lockSecureR}R)`,
   });
 
   saveState(db);

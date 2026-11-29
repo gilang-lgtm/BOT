@@ -12,11 +12,18 @@ const STATE_FILE = path.join(__dirname, "terminal-state.json");
 const TERMINAL_EMAIL = "jessicantik@gmail.com";
 const TERMINAL_PASSWORD = "jessicantik";
 
-app.use(cors());
+// Izinkan akses dari hosting frontend terpisah (Cross-Origin)
+app.use(
+  cors({
+    origin: "*",
+    methods: ["GET", "POST", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+  })
+);
 app.use(express.json());
-app.use(express.static(__dirname)); // Melayani index.html, style.css, app.js langsung dari VPS
+app.use(express.static(__dirname));
 
-// ---------- STATE DEFAULT (DIPAKAI SAAT PERTAMA KALI JALAN) ----------
+// ---------- STATE DEFAULT ----------
 const DEFAULT_STATE = {
   isAutoExec: true,
   isPaused: false,
@@ -59,6 +66,7 @@ const DEFAULT_STATE = {
     ],
   },
   aiEvaluation: {
+    timeframe: "M5",
     score: 68,
     decision: "CAUTION",
     setupType: "REVERSAL SETUP",
@@ -67,7 +75,7 @@ const DEFAULT_STATE = {
     trend: "Valid",
     sweep: "Confirmed",
     reasons: [
-      "+ Menunggu sinkronisasi candle live dari feed market VPS.",
+      "+ Liquidity Sweep dan Bullish MSS terkonfirmasi di atas EMA 20.",
       "+ Guard harian, filter sesi, dan spread aktif memantau.",
     ],
     updatedAt: new Date().toISOString(),
@@ -108,13 +116,45 @@ function saveState(stateObj) {
 
 let db = loadState();
 
-// ---------- HELPER WAKTU WIB & PERHITUNGAN ----------
+// ---------- HELPER WAKTU WIB & KONDISI PASAR ----------
 function getTodayIsoWib() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
 }
 
 function getNowTimeWib() {
   return new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false }).slice(0, 5);
+}
+
+function getActiveSessionCodeWib() {
+  const wibStr = new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false });
+  const [hh, mm] = wibStr.split(":").map(Number);
+  const nowMin = hh * 60 + mm;
+
+  const inLondon = nowMin >= 14 * 60 && nowMin < 22 * 60;
+  const inNy = nowMin >= 19 * 60 || nowMin < 3 * 60;
+  const inAsia = nowMin >= 6 * 60 && nowMin < 14 * 60;
+
+  if (inLondon && inNy) return "LONDON_NY";
+  if (inNy) return "NEW_YORK";
+  if (inLondon) return "LONDON";
+  if (inAsia) return "ASIA";
+  return "OFF_SESSION";
+}
+
+function getMarketCondition(bars) {
+  const session = getActiveSessionCodeWib();
+  let bias = "Bias campur";
+  if (bars && bars.length >= 20) {
+    const recent = bars.slice(-20);
+    const first = recent[0].close;
+    const last = recent[recent.length - 1].close;
+    const diff = last - first;
+    if (diff > 4.5) bias = "Bullish kuat";
+    else if (diff < -4.5) bias = "Bearish kuat";
+    else bias = "Bias campur";
+  }
+  const newsStatus = db.newsConfig.enabled && db.newsConfig.events.length > 0 ? "GUARD_ON" : "NONE";
+  return { bias, session, newsStatus };
 }
 
 function calculateLotSize(slPips) {
@@ -126,8 +166,8 @@ function calculateLotSize(slPips) {
   return Number(Math.max(0.01, rawLot).toFixed(2));
 }
 
-// ---------- LIVE MARKET DATA XAU/USD (CACHE + FEED) ----------
-const candleCache = {}; // key: tf ("1", "5", "15", "60", "240") -> { fetchedAt, bars }
+// ---------- LIVE MARKET DATA XAU/USD ----------
+const candleCache = {};
 let lastLivePrice = 0;
 
 function fetchYahooCandles(symbol, interval, range) {
@@ -177,6 +217,7 @@ async function getLiveBars(tf = "5") {
     "1": { interval: "1m", range: "1d" },
     "5": { interval: "5m", range: "2d" },
     "15": { interval: "15m", range: "5d" },
+    "30": { interval: "30m", range: "5d" },
     "60": { interval: "60m", range: "1mo" },
     "240": { interval: "1h", range: "3mo" },
   };
@@ -199,12 +240,11 @@ async function getLiveBars(tf = "5") {
     lastLivePrice = sliced[sliced.length - 1].close;
     return sliced;
   } catch (err) {
-    console.warn("[MARKET] Menggunakan cache terakhir:", err.message);
     return candleCache[tf]?.bars || [];
   }
 }
 
-// ---------- MESIN MONITOR POSISI AKTIF (PROFITLOCK + TP/SL LIVE) ----------
+// ---------- MONITOR POSISI AKTIF (PROFITLOCK + TP/SL LIVE) ----------
 function monitorPositionsWithLivePrice(currentPrice) {
   if (!currentPrice || !db.openPositions.length) return;
   let stateChanged = false;
@@ -221,7 +261,6 @@ function monitorPositionsWithLivePrice(currentPrice) {
     const slPips = slDist * 10;
     pos.floatingUsd = Number((currentR * slPips * pos.lot * 10).toFixed(2));
 
-    // 1. Cek ProfitLock Otomatis
     if (db.riskConfig.profitLockEnabled && currentR >= db.riskConfig.lockTriggerR && !pos.isLocked) {
       const lockDist = slDist * db.riskConfig.lockSecureR;
       pos.slCurrent = isBuy
@@ -232,7 +271,6 @@ function monitorPositionsWithLivePrice(currentPrice) {
       stateChanged = true;
     }
 
-    // 2. Cek Eksekusi TP atau SL
     const hitTp = isBuy ? currentPrice >= pos.tp : currentPrice <= pos.tp;
     const hitSl = isBuy ? currentPrice <= pos.slCurrent : currentPrice >= pos.slCurrent;
 
@@ -240,6 +278,7 @@ function monitorPositionsWithLivePrice(currentPrice) {
       const exitPrice = hitTp ? pos.tp : pos.slCurrent;
       const realizedMove = isBuy ? exitPrice - pos.entry : pos.entry - exitPrice;
       const realizedR = slDist > 0 ? Number((realizedMove / slDist).toFixed(2)) : 0;
+      const realizedPips = Number((realizedMove * 10).toFixed(1));
       const tpPips = Number((Math.abs(pos.tp - pos.entry) * 10).toFixed(1));
       const profitUsd = Number((realizedR * Number(slPips.toFixed(1)) * pos.lot * 10).toFixed(2));
 
@@ -247,12 +286,14 @@ function monitorPositionsWithLivePrice(currentPrice) {
       db.journal.unshift({
         date: getTodayIsoWib(),
         time: getNowTimeWib(),
+        timeframe: pos.timeframe || "M5",
         side: pos.side,
         lot: pos.lot,
         entry: pos.entry,
         exitPrice,
         slPips: Number(slPips.toFixed(1)),
         tpPips,
+        pips: realizedPips,
         score: pos.score || db.aiEvaluation.score || 70,
         r: realizedR,
         profitUsd,
@@ -272,7 +313,6 @@ function monitorPositionsWithLivePrice(currentPrice) {
 
 // ---------- REST API ENDPOINTS ----------
 
-// 1. Login Verifikasi
 app.post("/api/login", (req, res) => {
   const { email, password } = req.body || {};
   if (
@@ -284,7 +324,6 @@ app.post("/api/login", (req, res) => {
   return res.status(401).json({ ok: false, message: "Email atau password tidak valid." });
 });
 
-// 2. Ambil Semua State + Live Candles
 app.get("/api/state", async (req, res) => {
   const tf = String(req.query.tf || "5");
   const bars = await getLiveBars(tf);
@@ -300,11 +339,11 @@ app.get("/api/state", async (req, res) => {
     serverTimeWib: getNowTimeWib(),
     livePrice,
     bars,
+    marketCondition: getMarketCondition(bars),
     state: db,
   });
 });
 
-// 3. Simpan Pengaturan Permanen (Risk, Session, News, Modal Awal)
 app.post("/api/settings", (req, res) => {
   const { riskConfig, sessionConfig, newsConfig, initialBalance, currentSpreadPips } = req.body || {};
 
@@ -324,7 +363,6 @@ app.post("/api/settings", (req, res) => {
   res.json({ ok: true, state: db });
 });
 
-// 4. Toggle Mode AUTO/MANUAL & PAUSE/RESUME
 app.post("/api/mode", (req, res) => {
   const { isAutoExec, isPaused } = req.body || {};
   if (typeof isAutoExec === "boolean") db.isAutoExec = isAutoExec;
@@ -333,9 +371,9 @@ app.post("/api/mode", (req, res) => {
   res.json({ ok: true, state: db });
 });
 
-// 5. Eksekusi Manual dari Web (BUY / SELL / SKIP)
 app.post("/api/trade/manual", async (req, res) => {
-  const { action } = req.body || {};
+  const { action, timeframe } = req.body || {};
+  const tfLabel = timeframe || "M5";
   const bars = await getLiveBars("5");
   const currentPrice = bars.length ? bars[bars.length - 1].close : lastLivePrice || 3650.0;
   const slPips = 22.0;
@@ -345,11 +383,13 @@ app.post("/api/trade/manual", async (req, res) => {
     db.journal.unshift({
       date: getTodayIsoWib(),
       time: getNowTimeWib(),
+      timeframe: tfLabel,
       side: "SKIP",
       lot: 0,
       entry: currentPrice,
       slPips: 0,
       tpPips: 0,
+      pips: 0,
       score: db.aiEvaluation.score || 68,
       r: 0,
       profitUsd: 0,
@@ -371,6 +411,7 @@ app.post("/api/trade/manual", async (req, res) => {
 
   db.openPositions.unshift({
     id: `MAN-${Date.now().toString().slice(-4)}`,
+    timeframe: tfLabel,
     side: action,
     pair: "XAU/USD",
     lot,
@@ -390,9 +431,8 @@ app.post("/api/trade/manual", async (req, res) => {
   res.json({ ok: true, state: db });
 });
 
-// 6. Tutup Posisi Aktif Secara Manual (Close / Close All)
 app.post("/api/trade/close", async (req, res) => {
-  const { id } = req.body || {}; // jika id === "ALL", tutup semua
+  const { id } = req.body || {};
   const bars = await getLiveBars("5");
   const currentPrice = bars.length ? bars[bars.length - 1].close : lastLivePrice;
 
@@ -405,6 +445,7 @@ app.post("/api/trade/close", async (req, res) => {
     const slDist = Math.abs(pos.entry - pos.slOriginal);
     const realizedMove = isBuy ? exitPrice - pos.entry : pos.entry - exitPrice;
     const realizedR = slDist > 0 ? Number((realizedMove / slDist).toFixed(2)) : 0;
+    const realizedPips = Number((realizedMove * 10).toFixed(1));
     const slPips = Number((slDist * 10).toFixed(1));
     const tpPips = Number((Math.abs(pos.tp - pos.entry) * 10).toFixed(1));
     const profitUsd = Number((realizedR * slPips * pos.lot * 10).toFixed(2));
@@ -413,12 +454,14 @@ app.post("/api/trade/close", async (req, res) => {
     db.journal.unshift({
       date: getTodayIsoWib(),
       time: getNowTimeWib(),
+      timeframe: pos.timeframe || "M5",
       side: pos.side,
       lot: pos.lot,
       entry: pos.entry,
       exitPrice,
       slPips,
       tpPips,
+      pips: realizedPips,
       score: pos.score || 70,
       r: realizedR,
       profitUsd,
@@ -430,16 +473,36 @@ app.post("/api/trade/close", async (req, res) => {
   res.json({ ok: true, state: db });
 });
 
-// 7. Endpoint Webhook untuk hybrid.js (Kirim Evaluasi AI & Sinyal Otomatis)
+// Webhook untuk hybrid.js (Kirim Evaluasi AI & Sinyal Otomatis per Timeframe)
 app.post("/api/ai-signal", (req, res) => {
   const payload = req.body || {};
+  const tfLabel = String(payload.timeframe || "M5").toUpperCase();
+
   db.aiEvaluation = {
     ...db.aiEvaluation,
     ...payload,
+    timeframe: tfLabel,
     updatedAt: new Date().toISOString(),
   };
 
-  // Jika mode AUTO aktif, tidak PAUSE, dan AI memutuskan EXECUTE
+  // Jika sinyal di-skip / tidak valid oleh AI, catat ke jurnal sebagai "tidak dihitung"
+  if (payload.decision === "SKIP" || payload.side === "SKIP") {
+    db.journal.unshift({
+      date: getTodayIsoWib(),
+      time: getNowTimeWib(),
+      timeframe: tfLabel,
+      side: "SKIP",
+      lot: 0,
+      entry: Number(payload.price || lastLivePrice),
+      slPips: 0,
+      tpPips: 0,
+      pips: 0,
+      score: payload.score || 50,
+      r: 0,
+      profitUsd: 0,
+    });
+  }
+
   if (db.isAutoExec && !db.isPaused && payload.decision === "EXECUTE" && (payload.side === "BUY" || payload.side === "SELL")) {
     const entry = Number(payload.price || lastLivePrice);
     const slPips = Number(payload.slPips || 22.0);
@@ -454,6 +517,7 @@ app.post("/api/ai-signal", (req, res) => {
     if (db.openPositions.length < db.riskConfig.maxOpenTrades) {
       db.openPositions.unshift({
         id: `AUTO-${Date.now().toString().slice(-4)}`,
+        timeframe: tfLabel,
         side: payload.side,
         pair: "XAU/USD",
         lot,
@@ -476,5 +540,5 @@ app.post("/api/ai-signal", (req, res) => {
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`[AI TERMINAL] Server berjalan di http://0.0.0.0:${PORT}`);
+  console.log(`[AI TERMINAL] Backend API berjalan di http://0.0.0.0:${PORT}`);
 });

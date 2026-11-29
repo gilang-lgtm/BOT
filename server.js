@@ -9,22 +9,27 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const STATE_FILE = path.join(__dirname, "terminal-state.json");
 
 const TERMINAL_EMAIL = "jessicantik@gmail.com";
 const TERMINAL_PASSWORD = "jessicantik";
 
+// Middleware CORS & JSON Parser
 app.use(
   cors({
     origin: "*",
-    methods: ["GET", "POST", "OPTIONS"],
+    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
-app.use(express.json({ limit: "5mb" }));
+app.use(express.json({ limit: "10mb" }));
+app.use(express.urlencoded({ extended: true }));
+
+// Sajikan file statis jika frontend berada di folder yang sama
 app.use(express.static(__dirname));
 
+// Default State Awal Terminal
 const DEFAULT_STATE = {
   isAutoExec: true,
   isPaused: false,
@@ -70,19 +75,27 @@ const DEFAULT_STATE = {
     timeframe: "M5",
     score: 68,
     decision: "CAUTION",
-    setupType: "REVERSAL SETUP",
+    setupType: "HYBRID SMC",
     side: "BUY",
     price: 0,
     trend: "Valid",
     sweep: "Confirmed",
     reasons: [
-      "+ Menunggu konfirmasi setup hybrid dari MetaTrader 5...",
+      "+ Server VPS aktif dan siap menerima sinyal dari MetaTrader 5...",
     ],
     updatedAt: new Date().toISOString(),
   },
   openPositions: [],
   journal: [],
 };
+
+function saveState(stateObj) {
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify(stateObj, null, 2), "utf8");
+  } catch (err) {
+    console.error("[STATE] Gagal menyimpan terminal-state.json:", err.message);
+  }
+}
 
 function loadState() {
   try {
@@ -96,35 +109,36 @@ function loadState() {
         sessionConfig: { ...DEFAULT_STATE.sessionConfig, ...(parsed.sessionConfig || {}) },
         newsConfig: { ...DEFAULT_STATE.newsConfig, ...(parsed.newsConfig || {}) },
         aiEvaluation: { ...DEFAULT_STATE.aiEvaluation, ...(parsed.aiEvaluation || {}) },
+        openPositions: Array.isArray(parsed.openPositions) ? parsed.openPositions : [],
+        journal: Array.isArray(parsed.journal) ? parsed.journal : [],
       };
     }
   } catch (err) {
     console.error("[STATE] Gagal membaca terminal-state.json:", err.message);
   }
-  saveState(DEFAULT_STATE);
-  return JSON.parse(JSON.stringify(DEFAULT_STATE));
-}
-
-function saveState(stateObj) {
-  try {
-    fs.writeFileSync(STATE_FILE, JSON.stringify(stateObj, null, 2), "utf8");
-  } catch (err) {
-    console.error("[STATE] Gagal menyimpan terminal-state.json:", err.message);
-  }
+  const fresh = JSON.parse(JSON.stringify(DEFAULT_STATE));
+  saveState(fresh);
+  return fresh;
 }
 
 let db = loadState();
 
+// ---------- HELPER WAKTU WIB & KALKULASI ----------
 function getTodayIsoWib() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
 }
 
 function getNowTimeWib() {
-  return new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false }).slice(0, 5);
+  return new Date()
+    .toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false })
+    .slice(0, 5);
 }
 
 function getActiveSessionCodeWib() {
-  const wibStr = new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false });
+  const wibStr = new Date().toLocaleTimeString("en-GB", {
+    timeZone: "Asia/Jakarta",
+    hour12: false,
+  });
   const [hh, mm] = wibStr.split(":").map(Number);
   const nowMin = hh * 60 + mm;
 
@@ -142,23 +156,25 @@ function getActiveSessionCodeWib() {
 function getMarketCondition(bars) {
   const session = getActiveSessionCodeWib();
   let bias = "Bias campur";
-  if (bars && bars.length >= 20) {
+  if (Array.isArray(bars) && bars.length >= 20) {
     const recent = bars.slice(-20);
     const diff = recent[recent.length - 1].close - recent[0].close;
     if (diff > 4.5) bias = "Bullish kuat";
     else if (diff < -4.5) bias = "Bearish kuat";
-    else bias = "Bias campur";
   }
-  const newsStatus = db.newsConfig.enabled && db.newsConfig.events.length > 0 ? "GUARD_ON" : "NONE";
+  const newsStatus =
+    db.newsConfig.enabled && db.newsConfig.events.length > 0 ? "GUARD_ON" : "NONE";
   return { bias, session, newsStatus };
 }
 
 function calculateLotSize(slPips) {
   const cfg = db.riskConfig;
-  if (cfg.lotMode === "fixed_lot") return Number(Number(cfg.fixedLot).toFixed(2));
-  const riskMoney = db.balance * (cfg.riskPercent / 100);
-  let rawLot = slPips > 0 ? riskMoney / (slPips * 10) : cfg.fixedLot;
-  rawLot = Math.min(rawLot, cfg.maxLot);
+  if (cfg.lotMode === "fixed_lot") {
+    return Number(Number(cfg.fixedLot || 0.1).toFixed(2));
+  }
+  const riskMoney = db.balance * (Number(cfg.riskPercent || 1.0) / 100);
+  let rawLot = slPips > 0 ? riskMoney / (slPips * 10) : Number(cfg.fixedLot || 0.1);
+  rawLot = Math.min(rawLot, Number(cfg.maxLot || 0.5));
   return Number(Math.max(0.01, rawLot).toFixed(2));
 }
 
@@ -169,38 +185,55 @@ let lastMt5TickAt = 0;
 
 function fetchYahooCandles(symbol, interval, range) {
   return new Promise((resolve, reject) => {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${range}`;
-    https
-      .get(url, { headers: { "User-Agent": "Mozilla/5.0" } }, (res) => {
-        let data = "";
-        res.on("data", (chunk) => (data += chunk));
-        res.on("end", () => {
-          try {
-            const json = JSON.parse(data);
-            const result = json.chart?.result?.[0];
-            if (!result || !result.timestamp) return reject(new Error("Data kosong"));
-            const timestamps = result.timestamp;
-            const quote = result.indicators.quote[0];
-            const bars = [];
-            for (let i = 0; i < timestamps.length; i++) {
-              if (quote.open[i] != null && quote.high[i] != null && quote.low[i] != null && quote.close[i] != null) {
-                bars.push({
-                  time: timestamps[i],
-                  open: Number(quote.open[i].toFixed(2)),
-                  high: Number(quote.high[i].toFixed(2)),
-                  low: Number(quote.low[i].toFixed(2)),
-                  close: Number(quote.close[i].toFixed(2)),
-                });
-              }
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+      symbol
+    )}?interval=${interval}&range=${range}`;
+
+    const req = https.get(url, { headers: { "User-Agent": "Mozilla/5.0" } }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+      let data = "";
+      res.on("data", (chunk) => (data += chunk));
+      res.on("end", () => {
+        try {
+          const json = JSON.parse(data);
+          const result = json.chart?.result?.[0];
+          if (!result || !result.timestamp) return reject(new Error("Data kosong"));
+          const timestamps = result.timestamp;
+          const quote = result.indicators.quote[0];
+          const bars = [];
+          for (let i = 0; i < timestamps.length; i++) {
+            if (
+              quote.open[i] != null &&
+              quote.high[i] != null &&
+              quote.low[i] != null &&
+              quote.close[i] != null
+            ) {
+              bars.push({
+                time: timestamps[i],
+                open: Number(quote.open[i].toFixed(2)),
+                high: Number(quote.high[i].toFixed(2)),
+                low: Number(quote.low[i].toFixed(2)),
+                close: Number(quote.close[i].toFixed(2)),
+              });
             }
-            if (!bars.length) return reject(new Error("Bar kosong"));
-            resolve(bars);
-          } catch (e) {
-            reject(e);
           }
-        });
-      })
-      .on("error", reject);
+          if (!bars.length) return reject(new Error("Bar kosong"));
+          resolve(bars);
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+
+    req.setTimeout(6000, () => {
+      req.destroy();
+      reject(new Error("Timeout mengambil data candle"));
+    });
+
+    req.on("error", reject);
   });
 }
 
@@ -229,7 +262,7 @@ async function getLiveBars(tf = "5") {
     }
     const sliced = bars.slice(-100);
     candleCache[tf] = { fetchedAt: now, bars: sliced };
-    if (now - lastMt5TickAt > 15000) {
+    if (now - lastMt5TickAt > 15000 && sliced.length) {
       lastLivePrice = sliced[sliced.length - 1].close;
     }
     return sliced;
@@ -255,12 +288,17 @@ function monitorPositionsWithLivePrice(currentPrice) {
     const slPips = slDist * 10;
     pos.floatingUsd = Number((currentR * slPips * pos.lot * 10).toFixed(2));
 
+    // Posisi asli dari MT5 dikelola langsung oleh EA di MT5
     if (pos.source === "MT5") {
       remaining.push(pos);
       continue;
     }
 
-    if (db.riskConfig.profitLockEnabled && currentR >= db.riskConfig.lockTriggerR && !pos.isLocked) {
+    if (
+      db.riskConfig.profitLockEnabled &&
+      currentR >= db.riskConfig.lockTriggerR &&
+      !pos.isLocked
+    ) {
       const lockDist = slDist * db.riskConfig.lockSecureR;
       pos.slCurrent = isBuy
         ? Number((pos.entry + lockDist).toFixed(2))
@@ -309,6 +347,25 @@ function monitorPositionsWithLivePrice(currentPrice) {
     saveState(db);
   }
 }
+
+// ---------- HEALTH CHECK CONTAINER ----------
+app.get("/", (req, res) => {
+  const indexPath = path.join(__dirname, "index.html");
+  if (fs.existsSync(indexPath)) {
+    return res.sendFile(indexPath);
+  }
+  return res.json({
+    ok: true,
+    service: "AI Trading Terminal & MT5 Bridge",
+    status: "RUNNING",
+    mt5Connected: Date.now() - lastMt5TickAt < 20000,
+    serverTimeWib: getNowTimeWib(),
+  });
+});
+
+app.get("/health", (req, res) => {
+  res.json({ ok: true, status: "HEALTHY" });
+});
 
 // ---------- ENDPOINT METATRADER 5 (REAL-TIME BRIDGE) ----------
 
@@ -443,7 +500,9 @@ app.post("/api/mt5/trade-closed", (req, res) => {
 app.post("/api/import-backtest", (req, res) => {
   const { trades, replaceExisting } = req.body || {};
   if (!Array.isArray(trades) || !trades.length) {
-    return res.status(400).json({ ok: false, message: "Format data backtest kosong atau tidak valid." });
+    return res
+      .status(400)
+      .json({ ok: false, message: "Format data backtest kosong atau tidak valid." });
   }
 
   const normalized = trades.map((t) => ({
@@ -489,7 +548,8 @@ app.post("/api/login", (req, res) => {
 app.get("/api/state", async (req, res) => {
   const tf = String(req.query.tf || "5");
   const bars = await getLiveBars(tf);
-  const livePrice = lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 0;
+  const livePrice =
+    lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 0;
 
   if (livePrice > 0) {
     monitorPositionsWithLivePrice(livePrice);
@@ -508,7 +568,8 @@ app.get("/api/state", async (req, res) => {
 });
 
 app.post("/api/settings", (req, res) => {
-  const { riskConfig, sessionConfig, newsConfig, initialBalance, currentSpreadPips } = req.body || {};
+  const { riskConfig, sessionConfig, newsConfig, initialBalance, currentSpreadPips } =
+    req.body || {};
 
   if (typeof initialBalance === "number" && initialBalance > 0) {
     const diff = initialBalance - db.initialBalance;
@@ -538,7 +599,12 @@ app.post("/api/trade/manual", async (req, res) => {
   const { action, timeframe } = req.body || {};
   const tfLabel = timeframe || "M5";
   const bars = await getLiveBars("5");
-  const currentPrice = lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 3650.0;
+  const currentPrice =
+    lastLivePrice > 0
+      ? lastLivePrice
+      : bars.length
+      ? bars[bars.length - 1].close
+      : 3650.0;
   const slPips = 22.0;
   const lot = calculateLotSize(slPips);
 
@@ -566,7 +632,10 @@ app.post("/api/trade/manual", async (req, res) => {
   }
 
   const dist = slPips / 10;
-  const sl = action === "BUY" ? Number((currentPrice - dist).toFixed(2)) : Number((currentPrice + dist).toFixed(2));
+  const sl =
+    action === "BUY"
+      ? Number((currentPrice - dist).toFixed(2))
+      : Number((currentPrice + dist).toFixed(2));
   const tp =
     action === "BUY"
       ? Number((currentPrice + dist * db.riskConfig.rrTarget).toFixed(2))
@@ -598,10 +667,13 @@ app.post("/api/trade/manual", async (req, res) => {
 app.post("/api/trade/close", async (req, res) => {
   const { id } = req.body || {};
   const bars = await getLiveBars("5");
-  const currentPrice = lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 0;
+  const currentPrice =
+    lastLivePrice > 0 ? lastLivePrice : bars.length ? bars[bars.length - 1].close : 0;
 
-  const toClose = id === "ALL" ? [...db.openPositions] : db.openPositions.filter((p) => p.id === id);
-  db.openPositions = id === "ALL" ? [] : db.openPositions.filter((p) => p.id !== id);
+  const toClose =
+    id === "ALL" ? [...db.openPositions] : db.openPositions.filter((p) => p.id === id);
+  db.openPositions =
+    id === "ALL" ? [] : db.openPositions.filter((p) => p.id !== id);
 
   for (const pos of toClose) {
     const exitPrice = currentPrice || pos.entry;
@@ -667,6 +739,15 @@ app.post("/api/ai-signal", (req, res) => {
 
   saveState(db);
   res.json({ ok: true, state: db });
+});
+
+// Penanganan error global agar server tetap stabil
+process.on("uncaughtException", (err) => {
+  console.error("[UNCAUGHT EXCEPTION]", err.message);
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[UNHANDLED REJECTION]", reason);
 });
 
 app.listen(PORT, "0.0.0.0", () => {

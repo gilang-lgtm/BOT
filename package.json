@@ -1,16 +1,12 @@
 {
-  "name": "smc-agent-gratis",
-  "version": "3.0.0",
-  "private": true,
+  "name": "bot-trading-terminal",
+  "version": "1.0.0",
   "type": "module",
-  "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "test": "node test.js",
-    "test-telegram": "node --env-file=.env server.js --test",
-    "backtest": "node --env-file=.env backtest.js"
+    "start": "node server.js"
   },
-  "engines": {
-    "node": ">=20.6"
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2"
   }
 }

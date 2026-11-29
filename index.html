@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Trading Terminal — XAU/USD</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+  <!-- LOGIN OVERLAY -->
+  <div id="loginOverlay" class="login-overlay">
+    <div class="login-card">
+      <div class="login-badge mono">SECURE ACCESS</div>
+      <h1 class="login-title">AI Trading Terminal</h1>
+      <p class="login-sub">Masukkan email dan password untuk membuka panel kontrol dan eksekusi live XAU/USD.</p>
+      <form id="loginForm" onsubmit="handleLogin(event)">
+        <input type="email" id="emailInput" class="input-field mono" placeholder="Email terminal" required autofocus />
+        <input type="password" id="passwordInput" class="input-field mono" placeholder="Password terminal" required />
+        <p id="loginError" class="login-error hidden">Email atau password tidak valid. Silakan periksa kembali.</p>
+        <button type="submit" id="loginSubmitBtn" class="btn btn-primary w-full">Masuk ke Terminal</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- APP SHELL -->
+  <div id="appShell" class="app-shell hidden">
+
+    <!-- SIDEBAR NAVIGASI -->
+    <aside class="sidebar">
+      <div>
+        <div class="sidebar-brand">
+          <div class="brand-mark"></div>
+          <div>
+            <div class="brand-title">AI TERMINAL</div>
+            <div class="brand-sub mono">XAU/USD • LIVE VPS</div>
+          </div>
+        </div>
+
+        <nav class="sidebar-nav">
+          <button class="nav-item active" data-page="dashboard" onclick="switchPage('dashboard')">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            <span>Dashboard & Chart</span>
+          </button>
+          <button class="nav-item" data-page="risk" onclick="switchPage('risk')">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>Risk, DD & ProfitLock</span>
+          </button>
+          <button class="nav-item" data-page="session" onclick="switchPage('session')">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            <span>Sesi, Spread & News</span>
+          </button>
+          <button class="nav-item" data-page="journal" onclick="switchPage('journal')">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+            <span>Jurnal & Kalender</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer mono">
+        <div class="module-status-box">
+          <div class="mod-row"><span>VPS Sync</span><strong id="modVpsSync" class="text-green">CONNECTED</strong></div>
+          <div class="mod-row"><span>DD Guard</span><strong id="modDd" class="text-green">OK</strong></div>
+          <div class="mod-row"><span>Session</span><strong id="modSession" class="text-sky">ACTIVE</strong></div>
+          <div class="mod-row"><span>News Guard</span><strong id="modNews" class="text-sky">-30m/+30m</strong></div>
+          <div class="mod-row"><span>ProfitLock</span><strong id="modLock" class="text-gold">+0.6R → +0.3R</strong></div>
+        </div>
+        <button class="btn btn-outline w-full" onclick="logout()">Kunci Terminal</button>
+      </div>
+    </aside>
+
+    <!-- KONTEN UTAMA -->
+    <div class="main-content">
+
+      <!-- ALERT GUARD BANNER -->
+      <div id="guardAlertBanner" class="guard-banner hidden mono">
+        <span id="guardAlertText">GUARD ACTIVE: Entry baru ditahan.</span>
+        <button class="btn btn-dark btn-sm" onclick="resetCircuitBreaker()">Reset Guard</button>
+      </div>
+
+      <!-- TOP BAR METRIK AKUN -->
+      <header class="card top-bar">
+        <div class="account-strip mono">
+          <div class="acc-item">
+            <span class="acc-label">ENGINE STATUS</span>
+            <span id="botStatusPill" class="status-pill"><span class="dot-live"></span><span id="botStatusText">AUTO RUNNING</span></span>
+          </div>
+          <div class="acc-item">
+            <span class="acc-label">BALANCE AKUN</span>
+            <strong id="accBalance" class="text-white">$10,000.00</strong>
+          </div>
+          <div class="acc-item">
+            <span class="acc-label">NET PROFIT / ROI</span>
+            <strong id="accRoiModal" class="text-green">+$0.00 (+0.00%)</strong>
+          </div>
+          <div class="acc-item">
+            <span class="acc-label">WIN RATE</span>
+            <strong id="accWinRate" class="text-sky">0% (0/0)</strong>
+          </div>
+          <div class="acc-item">
+            <span class="acc-label">DAILY PNL / LIMIT</span>
+            <strong id="accDailyDd" class="text-green">+0.00R / -3.0R</strong>
+          </div>
+          <div class="acc-item">
+            <span class="acc-label">SPREAD</span>
+            <strong id="accSpread" class="text-sky">1.8p (Max 3.5p)</strong>
+          </div>
+        </div>
+
+        <div class="top-actions">
+          <button id="btnAuto" class="btn btn-primary" onclick="toggleAutoMode()">Mode: AUTO</button>
+          <button id="btnPause" class="btn btn-dark" onclick="togglePauseMode()">Pause</button>
+        </div>
+      </header>
+
+      <!-- ========================================================= -->
+      <!-- HALAMAN 1: DASHBOARD & CHART                              -->
+      <!-- ========================================================= -->
+      <section id="page-dashboard" class="page-view active">
+        <div class="dashboard-grid">
+          <div class="card chart-panel">
+            <div class="chart-toolbar">
+              <div class="tf-switcher mono">
+                <span class="symbol-tag">XAU/USD</span>
+                <button class="tf-btn" onclick="changeChartTf('1', this)">M1</button>
+                <button class="tf-btn active" onclick="changeChartTf('5', this)">M5</button>
+                <button class="tf-btn" onclick="changeChartTf('15', this)">M15</button>
+                <button class="tf-btn" onclick="changeChartTf('60', this)">H1</button>
+                <button class="tf-btn" onclick="changeChartTf('240', this)">H4</button>
+                <span class="auto-ea-badge" id="livePriceBadge">LIVE: --</span>
+              </div>
+              <div class="chart-legend mono">
+                <span class="leg-ema">EMA 20</span>
+                <span class="leg-tp">TP</span>
+                <span class="leg-entry">ENTRY</span>
+                <span class="leg-sl">SL / LOCK</span>
+              </div>
+            </div>
+            <div id="chartContainer" class="chart-canvas"></div>
+          </div>
+
+          <aside class="card ai-panel">
+            <div class="ai-header">
+              <span class="panel-label">AI SETUP EVALUATION</span>
+              <span id="aiDecisionBadge" class="badge-caution">CAUTION</span>
+            </div>
+            <div class="ai-score-box">
+              <div class="score-number mono"><span id="aiScoreVal">68</span><small>/100</small></div>
+              <div class="score-meta">
+                <span id="aiSetupBadge" class="setup-pill">REVERSAL SETUP</span>
+                <span id="aiSidePrice" class="side-pill buy">BUY @ --</span>
+              </div>
+            </div>
+            <div class="eval-table mono">
+              <div class="eval-row"><span>Trend Alignment</span><strong id="evalTrend">Valid</strong></div>
+              <div class="eval-row"><span>Liquidity Sweep</span><strong id="evalSweep" class="text-green">Confirmed</strong></div>
+              <div class="eval-row"><span>Session & Spread</span><strong id="evalSessionSpread" class="text-sky">London/NY (1.8p)</strong></div>
+              <div class="eval-row"><span>Daily DD Guard</span><strong id="evalDdStatus" class="text-green">OK (0/3 Loss)</strong></div>
+              <div class="eval-row"><span>Calculated Lot</span><strong id="evalLotSize" class="text-gold">0.25 Lot</strong></div>
+            </div>
+            <div class="reasons-box">
+              <div class="panel-label">ANALISA & PROTOKOL PROTEKSI</div>
+              <ul id="reasonsList" class="reasons-list">
+                <li class="reason-pro">+ Memuat evaluasi real-time dari server VPS...</li>
+              </ul>
+            </div>
+
+            <!-- PANEL TOMBOL EKSEKUSI MANUAL (OTOMATIS MUNCUL SAAT MODE MANUAL) -->
+            <div id="manualActionPanel" class="manual-action-box hidden">
+              <div class="panel-label mb-2">EKSEKUSI MANUAL LIVE (AUTO OFF)</div>
+              <div class="manual-btn-grid">
+                <button class="btn btn-primary" onclick="manualTradeAction('BUY')">BUY</button>
+                <button class="btn btn-danger" onclick="manualTradeAction('SELL')">SELL</button>
+                <button class="btn btn-dark" onclick="manualTradeAction('SKIP')">SKIP</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <div class="card">
+          <div class="table-header">
+            <h2 class="panel-label">POSISI AKTIF & STATUS PROFITLOCK</h2>
+            <div style="display:flex;align-items:center;gap:12px;">
+              <span class="sub-hint mono" id="summaryMini">Win Rate: 0% | ROI Modal: +0.00%</span>
+              <button id="btnCloseAll" class="btn btn-danger btn-sm hidden" onclick="closePosition('ALL')">Close All</button>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table mono">
+              <thead>
+                <tr>
+                  <th>Instrumen</th>
+                  <th>Lot</th>
+                  <th>Entry</th>
+                  <th>SL Saat Ini</th>
+                  <th>Target TP</th>
+                  <th>Floating PnL</th>
+                  <th>Status ProfitLock</th>
+                  <th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody id="openPositionsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================================================= -->
+      <!-- HALAMAN 2: RISK, DAILY DRAWDOWN GUARD & PROFITLOCK        -->
+      <!-- ========================================================= -->
+      <section id="page-risk" class="page-view hidden">
+        <div class="three-col-grid">
+          <div class="card form-card">
+            <h2 class="panel-label mb-3">1. MODAL & POSITION SIZING (LOT)</h2>
+            <div class="form-group">
+              <label>Modal Awal Referensi ($)</label>
+              <input type="number" id="initialBalanceInput" class="input-field mono" step="100" min="100" value="10000" />
+            </div>
+
+            <div class="form-group">
+              <label>Mode Perhitungan Lot</label>
+              <select id="lotModeSelect" class="input-field mono" onchange="toggleLotModeFields()">
+                <option value="risk_percent">Risk Percent (% dari Modal)</option>
+                <option value="fixed_lot">Fixed Lot (Lot Tetap)</option>
+              </select>
+            </div>
+
+            <div id="fixedLotGroup" class="form-group hidden">
+              <label>Ukuran Fixed Lot</label>
+              <input type="number" id="fixedLotInput" class="input-field mono" step="0.01" min="0.01" value="0.10" />
+            </div>
+
+            <div id="riskPercentGroup">
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label>Risiko Per Trade (%)</label>
+                  <input type="number" id="riskPercentInput" class="input-field mono" step="0.1" min="0.1" max="10" value="1.0" />
+                </div>
+                <div class="form-group">
+                  <label>Max Lot</label>
+                  <input type="number" id="maxLotInput" class="input-field mono" step="0.01" min="0.01" value="0.50" />
+                </div>
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label>Target RR (TP)</label>
+                <input type="number" id="rrTargetInput" class="input-field mono" step="0.1" min="0.5" value="1.5" />
+              </div>
+              <div class="form-group">
+                <label>Buffer SL (x ATR14)</label>
+                <input type="number" id="slBufferInput" class="input-field mono" step="0.05" min="0.05" value="0.15" />
+              </div>
+            </div>
+          </div>
+
+          <div class="card form-card">
+            <h2 class="panel-label mb-3">2. DAILY DRAWDOWN & LOSS GUARD</h2>
+            <div class="form-group">
+              <label class="checkbox-label">
+                <input type="checkbox" id="ddGuardEnabled" checked />
+                <span>Aktifkan Circuit Breaker Harian</span>
+              </label>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label>Batas Rugi Harian (-R)</label>
+                <input type="number" id="maxDailyLossR" class="input-field mono" step="0.5" min="0.5" value="3.0" />
+                <small class="hint-text">Hentikan entry jika rugi ≥ batas</small>
+              </div>
+              <div class="form-group">
+                <label>Batas Rugi Harian (%)</label>
+                <input type="number" id="maxDailyLossPct" class="input-field mono" step="0.5" min="0.5" value="3.0" />
+                <small class="hint-text">Hentikan entry jika DD ≥ batas</small>
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label>Max SL Beruntun</label>
+                <input type="number" id="maxConsecLoss" class="input-field mono" min="1" max="10" value="3" />
+                <small class="hint-text">Jeda setelah SL berturut-turut</small>
+              </div>
+              <div class="form-group">
+                <label>Max Posisi Aktif</label>
+                <input type="number" id="maxOpenTrades" class="input-field mono" min="1" max="10" value="2" />
+                <small class="hint-text">Batas order terbuka serentak</small>
+              </div>
+            </div>
+          </div>
+
+          <div class="card form-card">
+            <h2 class="panel-label mb-3">3. PROTOKOL PROFITLOCK</h2>
+            <div class="form-group">
+              <label class="checkbox-label">
+                <input type="checkbox" id="profitLockEnabled" checked />
+                <span>Aktifkan ProfitLock Otomatis</span>
+              </label>
+            </div>
+
+            <div class="form-group">
+              <label>Pemicu ProfitLock (+R)</label>
+              <input type="number" id="lockTriggerR" class="input-field mono" step="0.1" min="0.2" value="0.6" />
+              <small class="hint-text">Geser SL saat profit menyentuh target</small>
+            </div>
+
+            <div class="form-group">
+              <label>Profit yang Dikunci (+R)</label>
+              <input type="number" id="lockSecureR" class="input-field mono" step="0.1" min="0.0" value="0.3" />
+              <small class="hint-text">Isi 0.0 untuk Break-Even (BEP)</small>
+            </div>
+
+            <button class="btn btn-primary w-full mt-2" onclick="saveRiskSettings()">Simpan ke VPS</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================================================= -->
+      <!-- HALAMAN 3: FILTER SESI TRADING, SPREAD GUARD & NEWS       -->
+      <!-- ========================================================= -->
+      <section id="page-session" class="page-view hidden">
+        <div class="two-col-grid">
+          <div class="card form-card">
+            <h2 class="panel-label mb-3">1. FILTER SESI TRADING (WIB) & SPREAD GUARD</h2>
+
+            <div class="form-group">
+              <label class="checkbox-label">
+                <input type="checkbox" id="sessionFilterEnabled" checked />
+                <span>Aktifkan Filter Sesi Trading Otomatis</span>
+              </label>
+            </div>
+
+            <div class="session-checkboxes mono">
+              <label class="sess-chip"><input type="checkbox" id="sessAsia" /> Asia (06:00 - 14:00 WIB)</label>
+              <label class="sess-chip"><input type="checkbox" id="sessLondon" checked /> London (14:00 - 22:00 WIB)</label>
+              <label class="sess-chip"><input type="checkbox" id="sessNewYork" checked /> New York (19:00 - 03:00 WIB)</label>
+            </div>
+
+            <div class="form-row-2 mt-2">
+              <div class="form-group">
+                <label>Jam Mulai Custom (WIB)</label>
+                <input type="time" id="customStartWib" class="input-field mono" value="14:00" />
+              </div>
+              <div class="form-group">
+                <label>Jam Selesai Custom (WIB)</label>
+                <input type="time" id="customEndWib" class="input-field mono" value="23:30" />
+              </div>
+            </div>
+
+            <hr class="divider" />
+
+            <div class="form-group">
+              <label class="checkbox-label">
+                <input type="checkbox" id="spreadGuardEnabled" checked />
+                <span>Aktifkan Spread Guard</span>
+              </label>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label>Batas Maksimal Spread (Pips)</label>
+                <input type="number" id="maxSpreadPips" class="input-field mono" step="0.1" min="0.5" value="3.5" />
+                <small class="hint-text">1 pip Gold = $0.10 per oz</small>
+              </div>
+              <div class="form-group">
+                <label>Spread Saat Ini (Pips)</label>
+                <input type="number" id="currentSpreadInput" class="input-field mono" step="0.1" min="0.1" value="1.8" />
+                <small class="hint-text">Spread feed broker</small>
+              </div>
+            </div>
+
+            <button class="btn btn-primary w-full mt-2" onclick="saveSessionAndSpreadSettings()">Simpan ke VPS</button>
+          </div>
+
+          <div class="card form-card">
+            <h2 class="panel-label mb-3">2. FILTER NEWS KALENDER HIGH-IMPACT</h2>
+            <div class="form-group">
+              <label class="checkbox-label">
+                <input type="checkbox" id="newsFilterEnabled" checked />
+                <span>Aktifkan Perlindungan Berita High-Impact</span>
+              </label>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label>Jeda Sebelum Berita (Menit)</label>
+                <input type="number" id="newsBeforeMin" class="input-field mono" min="5" max="180" value="30" />
+              </div>
+              <div class="form-group">
+                <label>Jeda Setelah Berita (Menit)</label>
+                <input type="number" id="newsAfterMin" class="input-field mono" min="5" max="180" value="30" />
+              </div>
+            </div>
+
+            <div class="table-header mt-2">
+              <span class="panel-label">JADWAL BERITA HARI INI (WIB)</span>
+              <button class="btn-link" onclick="addDummyNews()">+ Tambah Jadwal</button>
+            </div>
+
+            <table class="data-table mono mb-3">
+              <thead>
+                <tr>
+                  <th>Waktu (WIB)</th>
+                  <th>Currency</th>
+                  <th>Event</th>
+                  <th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody id="newsTableBody"></tbody>
+            </table>
+
+            <button class="btn btn-primary w-full" onclick="saveNewsSettings()">Simpan ke VPS</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================================================= -->
+      <!-- HALAMAN 4: JURNAL & KALENDER PERFORMA 1 BULAN             -->
+      <!-- ========================================================= -->
+      <section id="page-journal" class="page-view hidden">
+        <div class="card mb-4">
+          <div class="cal-top-bar">
+            <button class="btn btn-dark btn-sm" onclick="changeCalMonth(-1)">Prev</button>
+            <div class="cal-center-title">
+              <h2 id="calMonthTitle" class="cal-month-heading">November 2026</h2>
+              <span id="calMonthSummary" class="cal-month-sub mono">Profit Bulan Ini: +0.00%</span>
+            </div>
+            <button class="btn btn-dark btn-sm" onclick="changeCalMonth(1)">Next</button>
+          </div>
+
+          <div class="cal-wrapper">
+            <div class="cal-weekdays mono">
+              <div>Sun</div>
+              <div>Mon</div>
+              <div>Tue</div>
+              <div>Wed</div>
+              <div>Thu</div>
+              <div>Fri</div>
+              <div>Sat</div>
+            </div>
+            <div id="singleMonthCalendarGrid" class="cal-matrix-grid mono"></div>
+          </div>
+
+          <div class="cal-footer-legend mono">
+            <span>Klik kotak tanggal untuk menyaring transaksi</span>
+            <div class="legend-scale">
+              <span>Loss</span>
+              <i class="sw-loss-high"></i>
+              <i class="sw-loss-low"></i>
+              <i class="sw-empty"></i>
+              <i class="sw-win-low"></i>
+              <i class="sw-win-mid"></i>
+              <i class="sw-win-high"></i>
+              <span>High Profit</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="journal-toolbar">
+            <h2 class="panel-label">ARSIP DATA JURNAL TRANSAKSI (VPS DATABASE)</h2>
+            <div class="filter-controls mono">
+              <select id="journalPeriodFilter" class="input-field-sm" onchange="renderJournalPage()">
+                <option value="all">Semua Waktu</option>
+                <option value="day">Filter Per Tanggal</option>
+                <option value="week">Minggu Ini (7 Hari)</option>
+                <option value="month">Filter Per Bulan</option>
+              </select>
+              <input type="date" id="journalDateInput" class="input-field-sm hidden" onchange="renderJournalPage()" />
+              <input type="month" id="journalMonthInput" class="input-field-sm hidden" onchange="renderJournalPage()" />
+              <button class="btn btn-outline" onclick="exportCsv()">Export CSV</button>
+            </div>
+          </div>
+
+          <div class="journal-stats-bar mono" id="filteredStatsBar">
+            Total: 0 Trade | Win Rate: 0% | Profit Modal: +0.00%
+          </div>
+
+          <div class="table-scroll">
+            <table class="data-table mono">
+              <thead>
+                <tr>
+                  <th>Tanggal & Waktu</th>
+                  <th>Aksi</th>
+                  <th>Lot</th>
+                  <th>Entry</th>
+                  <th>SL / TP</th>
+                  <th>Skor AI</th>
+                  <th>Hasil (R / $ / % Modal)</th>
+                </tr>
+              </thead>
+              <tbody id="filteredJournalBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

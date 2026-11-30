@@ -10,8 +10,14 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const STATE_FILE = path.join(__dirname, "terminal-state.json");
 
-const TERMINAL_EMAIL = "jessicantik@gmail.com";
-const TERMINAL_PASSWORD = "jessicantik";
+const TERMINAL_EMAIL = process.env.TERMINAL_EMAIL || "jessicantik@gmail.com";
+const TERMINAL_PASSWORD = process.env.TERMINAL_PASSWORD || "jessicantik";
+
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const AUTO_CYCLE_MS = Number(process.env.AUTO_CYCLE_MS) || 5 * 60 * 1000; // 5 menit
+const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE) || 65;
+const AI_FALLBACK_LOCAL = process.env.AI_FALLBACK_LOCAL !== "false";
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -70,13 +76,13 @@ const DEFAULT_STATE = {
     timeframe: "M5",
     score: 68,
     decision: "CAUTION",
-    setupType: "HYBRID SMC",
+    setupType: "GEMINI AUTO-EXEC M5",
     side: "BUY",
     price: 0,
     trend: "Valid",
     sweep: "Confirmed",
     reasons: [
-      "+ Server VPS aktif dan siap menerima sinyal dari MetaTrader 5...",
+      "+ Server VPS aktif dan siap menjalankan siklus analisis Gemini setiap 5 menit...",
     ],
     updatedAt: new Date().toISOString(),
   },
@@ -145,6 +151,47 @@ function readJsonBody(req) {
   });
 }
 
+function postHttpsJson(hostname, urlPath, payloadObj, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const bodyStr = JSON.stringify(payloadObj);
+    const req = https.request(
+      {
+        hostname,
+        path: urlPath,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(bodyStr),
+          ...headers,
+        },
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (chunk) => (data += chunk));
+        res.on("end", () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            return reject(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 300)}`));
+          }
+          try {
+            resolve(JSON.parse(data));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }
+    );
+
+    req.setTimeout(12000, () => {
+      req.destroy();
+      reject(new Error("Timeout menghubungi Gemini API"));
+    });
+
+    req.on("error", reject);
+    req.write(bodyStr);
+    req.end();
+  });
+}
+
 // ---------- HELPER WAKTU WIB & KALKULASI ----------
 function getTodayIsoWib() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
@@ -175,6 +222,25 @@ function getActiveSessionCodeWib() {
   return "OFF_SESSION";
 }
 
+function isSessionPermittedNow() {
+  const cfg = db.sessionConfig;
+  if (!cfg || !cfg.enabled) return true;
+
+  const session = getActiveSessionCodeWib();
+  if (session === "ASIA" && cfg.asia) return true;
+  if (session === "LONDON" && cfg.london) return true;
+  if (session === "NEW_YORK" && cfg.newYork) return true;
+  if (session === "LONDON_NY" && (cfg.london || cfg.newYork)) return true;
+
+  const wibStr = new Date()
+    .toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false })
+    .slice(0, 5);
+  if (cfg.customStartWib && cfg.customEndWib) {
+    return wibStr >= cfg.customStartWib && wibStr <= cfg.customEndWib;
+  }
+  return false;
+}
+
 function getMarketCondition(bars) {
   const session = getActiveSessionCodeWib();
   let bias = "Bias campur";
@@ -198,6 +264,16 @@ function calculateLotSize(slPips) {
   let rawLot = slPips > 0 ? riskMoney / (slPips * 10) : Number(cfg.fixedLot || 0.1);
   rawLot = Math.min(rawLot, Number(cfg.maxLot || 0.5));
   return Number(Math.max(0.01, rawLot).toFixed(2));
+}
+
+function calcEma(values, period) {
+  if (!values.length) return 0;
+  const k = 2 / (period + 1);
+  let ema = values[0];
+  for (let i = 1; i < values.length; i++) {
+    ema = values[i] * k + ema * (1 - k);
+  }
+  return Number(ema.toFixed(2));
 }
 
 // ---------- LIVE MARKET CANDLE FEED ----------
@@ -293,6 +369,246 @@ async function getLiveBars(tf = "5") {
   }
 }
 
+// ---------- ANALISIS GEMINI & AUTO-EKSEKUSI TIAP 5 MENIT ----------
+function buildSignalSnapshot(bars, price) {
+  const closes = bars.map((b) => b.close);
+  const last5 = bars.slice(-5);
+  const emaFast = calcEma(closes.slice(-20), 6);
+  const emaSlow = calcEma(closes.slice(-50), 14);
+  const prevClose = bars.length >= 2 ? bars[bars.length - 2].close : price;
+  const lastCandle = bars.length >= 1 ? bars[bars.length - 1] : null;
+
+  return {
+    symbol: "XAU/USD",
+    timeframe: "M5",
+    price: Number(price.toFixed(2)),
+    prevClose: Number(prevClose.toFixed(2)),
+    emaFast,
+    emaSlow,
+    spreadPips: db.currentSpreadPips,
+    session: getActiveSessionCodeWib(),
+    lastCandle,
+    recent5Bars: last5,
+  };
+}
+
+function localTechnicalFallback(snapshot) {
+  const { price, emaFast, emaSlow, prevClose } = snapshot;
+  const bullPts =
+    (price >= emaFast ? 30 : 0) +
+    (emaFast >= emaSlow ? 30 : 0) +
+    (price >= prevClose ? 20 : 0);
+  const bearPts =
+    (price < emaFast ? 30 : 0) +
+    (emaFast < emaSlow ? 30 : 0) +
+    (price < prevClose ? 20 : 0);
+
+  if (bullPts >= bearPts && bullPts >= 50) {
+    return {
+      side: "BUY",
+      score: Math.min(90, bullPts + 10),
+      trend: emaFast >= emaSlow ? "Valid" : "Micro Bull",
+      sweep: "Fallback Local",
+      reasons: ["+ Evaluasi lokal: harga & momentum mengarah BUY"],
+    };
+  }
+  if (bearPts > bullPts && bearPts >= 50) {
+    return {
+      side: "SELL",
+      score: Math.min(90, bearPts + 10),
+      trend: emaFast < emaSlow ? "Valid" : "Micro Bear",
+      sweep: "Fallback Local",
+      reasons: ["+ Evaluasi lokal: tekanan & momentum mengarah SELL"],
+    };
+  }
+  return {
+    side: "SKIP",
+    score: Math.max(bullPts, bearPts),
+    trend: "Netral",
+    sweep: "None",
+    reasons: ["+ Momentum belum cukup jelas untuk eksekusi otomatis"],
+  };
+}
+
+async function askGeminiForExecution(snapshot) {
+  if (!GEMINI_API_KEY) {
+    if (!AI_FALLBACK_LOCAL) {
+      throw new Error("GEMINI_API_KEY belum diatur.");
+    }
+    return localTechnicalFallback(snapshot);
+  }
+
+  const prompt = [
+    "Anda adalah analis trading XAU/USD timeframe M5.",
+    "Evaluasi sinyal pasar berikut dan tentukan apakah bagus untuk BUY, SELL, atau SKIP.",
+    "Balas HANYA dengan JSON valid tanpa markdown, format persis:",
+    '{"side":"BUY|SELL|SKIP","score":0-100,"trend":"string","sweep":"string","reasons":["alasan singkat"]}',
+    `Data pasar: ${JSON.stringify(snapshot)}`,
+  ].join("\n");
+
+  const apiPath = `/v1beta/models/${encodeURIComponent(
+    GEMINI_MODEL
+  )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+
+  const response = await postHttpsJson("generativelanguage.googleapis.com", apiPath, {
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: {
+      temperature: 0.2,
+      responseMimeType: "application/json",
+    },
+  });
+
+  const rawText = response?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+  const cleaned = rawText.replace(/```json|```/gi, "").trim();
+  const parsed = JSON.parse(cleaned);
+
+  const side = String(parsed.side || "SKIP").toUpperCase();
+  const validSide = side === "BUY" || side === "SELL" ? side : "SKIP";
+  const score = Math.max(0, Math.min(100, Number(parsed.score ?? 50)));
+
+  return {
+    side: validSide,
+    score,
+    trend: String(parsed.trend || "Gemini M5"),
+    sweep: String(parsed.sweep || "Evaluated"),
+    reasons: Array.isArray(parsed.reasons) && parsed.reasons.length
+      ? parsed.reasons.map((r) => (String(r).startsWith("+") ? String(r) : `+ ${r}`))
+      : [`+ Gemini menilai sinyal ${validSide} dengan skor ${score}`],
+  };
+}
+
+function executeAiOrder(side, score, currentPrice) {
+  const slPips = 20.0;
+  const lot = calculateLotSize(slPips);
+  const dist = slPips / 10;
+  const sl =
+    side === "BUY"
+      ? Number((currentPrice - dist).toFixed(2))
+      : Number((currentPrice + dist).toFixed(2));
+  const tp =
+    side === "BUY"
+      ? Number((currentPrice + dist * db.riskConfig.rrTarget).toFixed(2))
+      : Number((currentPrice - dist * db.riskConfig.rrTarget).toFixed(2));
+
+  const id = `AI-${Date.now().toString().slice(-5)}`;
+  db.openPositions.unshift({
+    id,
+    source: "GEMINI_AI",
+    timeframe: "M5",
+    side,
+    pair: "XAU/USD",
+    lot,
+    entry: currentPrice,
+    currentPrice,
+    slOriginal: sl,
+    slCurrent: sl,
+    tp,
+    isLocked: false,
+    floatingR: 0,
+    floatingUsd: 0,
+    score,
+    lockStatus: `Gemini Auto • Lock (+${db.riskConfig.lockTriggerR}R -> +${db.riskConfig.lockSecureR}R)`,
+  });
+
+  return { id, lot, sl, tp };
+}
+
+async function runFiveMinuteGeminiCycle() {
+  try {
+    const bars = await getLiveBars("5");
+    const currentPrice =
+      lastLivePrice > 0
+        ? lastLivePrice
+        : bars.length
+        ? bars[bars.length - 1].close
+        : 3650.0;
+
+    if (!db.isAutoExec || db.isPaused) {
+      console.log(
+        `[AI-5M] Dilewati (isAutoExec=${db.isAutoExec}, isPaused=${db.isPaused})`
+      );
+      return;
+    }
+
+    if (
+      db.sessionConfig.spreadGuardEnabled &&
+      db.currentSpreadPips > db.sessionConfig.maxSpreadPips
+    ) {
+      console.log(
+        `[AI-5M] Spread ${db.currentSpreadPips} > max ${db.sessionConfig.maxSpreadPips}, dilewati.`
+      );
+      return;
+    }
+
+    if (!isSessionPermittedNow()) {
+      console.log(`[AI-5M] Di luar sesi aktif (${getActiveSessionCodeWib()}), dilewati.`);
+      return;
+    }
+
+    if (db.openPositions.length >= db.riskConfig.maxOpenTrades) {
+      console.log(
+        `[AI-5M] Posisi aktif sudah ${db.openPositions.length}/${db.riskConfig.maxOpenTrades}, dilewati.`
+      );
+      return;
+    }
+
+    const snapshot = buildSignalSnapshot(bars, currentPrice);
+    let aiRes;
+    try {
+      aiRes = await askGeminiForExecution(snapshot);
+    } catch (geminiErr) {
+      console.error("[GEMINI ERROR]", geminiErr.message);
+      if (!AI_FALLBACK_LOCAL) return;
+      aiRes = localTechnicalFallback(snapshot);
+    }
+
+    const shouldExecute =
+      (aiRes.side === "BUY" || aiRes.side === "SELL") && aiRes.score >= MIN_AI_SCORE;
+
+    db.aiEvaluation = {
+      timeframe: "M5",
+      score: aiRes.score,
+      decision: shouldExecute ? "EXECUTE" : "SKIP",
+      setupType: GEMINI_API_KEY ? `GEMINI (${GEMINI_MODEL})` : "GEMINI FALLBACK",
+      side: aiRes.side,
+      price: currentPrice,
+      trend: aiRes.trend,
+      sweep: aiRes.sweep,
+      reasons: aiRes.reasons,
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (shouldExecute) {
+      const order = executeAiOrder(aiRes.side, aiRes.score, currentPrice);
+      console.log(
+        `[AI-5M] EKSEKUSI ${aiRes.side} (${order.id}) lot=${order.lot} entry=${currentPrice} sl=${order.sl} tp=${order.tp} score=${aiRes.score}`
+      );
+    } else {
+      db.journal.unshift({
+        date: getTodayIsoWib(),
+        time: getNowTimeWib(),
+        timeframe: "M5",
+        side: "SKIP",
+        lot: 0,
+        entry: currentPrice,
+        slPips: 0,
+        tpPips: 0,
+        pips: 0,
+        score: aiRes.score,
+        r: 0,
+        profitUsd: 0,
+      });
+      console.log(
+        `[AI-5M] SKIP oleh AI (side=${aiRes.side}, score=${aiRes.score}, min=${MIN_AI_SCORE})`
+      );
+    }
+
+    saveState(db);
+  } catch (err) {
+    console.error("[AI-5M CYCLE ERROR]", err.message);
+  }
+}
+
 // ---------- MONITOR FLOATING PNL POSISI AKTIF ----------
 function monitorPositionsWithLivePrice(currentPrice) {
   if (!currentPrice || !db.openPositions.length) return;
@@ -371,7 +687,6 @@ function monitorPositionsWithLivePrice(currentPrice) {
 
 // ---------- HTTP SERVER & ROUTER NATIVE NODE.JS ----------
 const server = http.createServer(async (req, res) => {
-  // CORS Headers untuk akses lintas domain (Website & MT5)
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
@@ -399,7 +714,7 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 200, {
         ok: true,
-        service: "AI Trading Terminal & MT5 Bridge (Zero-Dependency)",
+        service: "AI Trading Terminal & Gemini 5m Auto-Exec",
         status: "RUNNING",
         mt5Connected: Date.now() - lastMt5TickAt < 20000,
         serverTimeWib: getNowTimeWib(),
@@ -635,7 +950,13 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, state: db });
     }
 
-    // 11. Endpoint Order Manual Website
+    // 11. Endpoint Trigger Siklus 5 Menit Manual (Berguna untuk tes cepat dari web)
+    if (req.method === "POST" && pathname === "/api/ai/run-now") {
+      await runFiveMinuteGeminiCycle();
+      return sendJson(res, 200, { ok: true, state: db });
+    }
+
+    // 12. Endpoint Order Manual Website
     if (req.method === "POST" && pathname === "/api/trade/manual") {
       const { action, timeframe } = await readJsonBody(req);
       const tfLabel = timeframe || "M5";
@@ -705,7 +1026,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, state: db });
     }
 
-    // 12. Endpoint Tutup Posisi Manual
+    // 13. Endpoint Tutup Posisi Manual
     if (req.method === "POST" && pathname === "/api/trade/close") {
       const { id } = await readJsonBody(req);
       const bars = await getLiveBars("5");
@@ -751,7 +1072,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, state: db });
     }
 
-    // 13. Endpoint AI Signal Umum
+    // 14. Endpoint AI Signal Umum
     if (req.method === "POST" && pathname === "/api/ai-signal") {
       const payload = await readJsonBody(req);
       const tfLabel = String(payload.timeframe || "M5").toUpperCase();
@@ -784,7 +1105,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, state: db });
     }
 
-    // 14. Sajikan File Statis Frontend Jika Ada
+    // 15. Sajikan File Statis Frontend Jika Ada
     if (req.method === "GET") {
       const safeRelPath = path.normalize(pathname).replace(/^(\.\.[\/\\])+/, "");
       const filePath = path.join(__dirname, safeRelPath);
@@ -811,5 +1132,11 @@ process.on("unhandledRejection", (reason) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[AI TERMINAL] Backend API & MT5 Bridge (Zero-Dependency) aktif di http://0.0.0.0:${PORT}`);
+  console.log(
+    `[AI TERMINAL] Backend API & Gemini 5m Auto-Exec aktif di http://0.0.0.0:${PORT} (Gemini key: ${
+      GEMINI_API_KEY ? "ADA" : "KOSONG/FALLBACK"
+    })`
+  );
+  setInterval(runFiveMinuteGeminiCycle, AUTO_CYCLE_MS);
+  setTimeout(runFiveMinuteGeminiCycle, 3000);
 });

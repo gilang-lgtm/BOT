@@ -8,7 +8,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const STATE_FILE = path.join(__dirname, "terminal-state.json");
+const STATE_FILE =
+  process.env.STATE_FILE_PATH || path.join(__dirname, "terminal-state.json");
+
+fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
 
 const TERMINAL_EMAIL = process.env.TERMINAL_EMAIL || "jessicantik@gmail.com";
 const TERMINAL_PASSWORD = process.env.TERMINAL_PASSWORD || "jessicantik";

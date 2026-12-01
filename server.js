@@ -18,8 +18,8 @@ const TERMINAL_PASSWORD = process.env.TERMINAL_PASSWORD || "jessicantik";
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-const AUTO_CYCLE_MS = Number(process.env.AUTO_CYCLE_MS) || 60 * 1000; // Setiap 1 menit
-const MONITOR_TICK_MS = Number(process.env.MONITOR_TICK_MS) || 3000; // Cek profit tipis tiap 3 detik
+const AUTO_CYCLE_MS = Number(process.env.AUTO_CYCLE_MS) || 60 * 1000;
+const MONITOR_TICK_MS = Number(process.env.MONITOR_TICK_MS) || 3000;
 const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE) || 40;
 const AI_FALLBACK_LOCAL = process.env.AI_FALLBACK_LOCAL !== "false";
 
@@ -34,7 +34,6 @@ const MIME_TYPES = {
   ".ico": "image/x-icon",
 };
 
-// Default State Awal Terminal
 const DEFAULT_STATE = {
   isAutoExec: true,
   isPaused: false,
@@ -46,10 +45,10 @@ const DEFAULT_STATE = {
     fixedLot: 0.01,
     riskPercent: 1.0,
     maxLot: 0.50,
-    entriesPerSignal: 5,       // Sekali buka posisi langsung 5 entry
-    quickCloseEnabled: true,     // Profit dikit langsung close
-    quickClosePips: 1.2,         // Tutup otomatis saat profit >= 1.2 pips (0.12 poin XAU)
-    quickCloseUsd: 0.01,         // Atau saat floating USD >= $0.01 (tipis)
+    entriesPerSignal: 5,
+    quickCloseEnabled: true,
+    quickClosePips: 1.2,
+    quickCloseUsd: 0.01,
     slPipsDefault: 12.0,
     rrTarget: 1.5,
     slBufferAtr: 0.15,
@@ -57,13 +56,13 @@ const DEFAULT_STATE = {
     maxDailyLossR: 3.0,
     maxDailyLossPct: 5.0,
     maxConsecLoss: 3,
-    maxOpenTrades: 10,           // Cukup untuk 5 entry per sinyal
+    maxOpenTrades: 10,
     profitLockEnabled: true,
     lockTriggerR: 0.6,
     lockSecureR: 0.3,
   },
   sessionConfig: {
-    enabled: false,              // Default mati agar 1m auto-exec jalan terus
+    enabled: false,
     asia: true,
     london: true,
     newYork: true,
@@ -133,7 +132,6 @@ function loadState() {
 
 let db = loadState();
 
-// ---------- HELPER HTTP & PARSER ----------
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(payload));
@@ -201,7 +199,6 @@ function postHttpsJson(hostname, urlPath, payloadObj, headers = {}) {
   });
 }
 
-// ---------- HELPER WAKTU WIB & KALKULASI ----------
 function getTodayIsoWib() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
 }
@@ -286,7 +283,6 @@ function calcEma(values, period) {
   return Number(ema.toFixed(2));
 }
 
-// ---------- LIVE MARKET CANDLE FEED ----------
 const candleCache = {};
 let lastLivePrice = 0;
 let lastMt5TickAt = 0;
@@ -379,7 +375,6 @@ async function getLiveBars(tf = "1") {
   }
 }
 
-// ---------- ANALISIS GEMINI & AUTO-EKSEKUSI 5 ENTRY TIAP 1 MENIT ----------
 function buildSignalSnapshot(bars, price) {
   const closes = bars.map((b) => b.close);
   const last5 = bars.slice(-5);
@@ -636,7 +631,6 @@ async function runOneMinuteGeminiCycle() {
   }
 }
 
-// ---------- MONITOR FLOATING PNL & QUICK-CLOSE PROFIT TIPIS ----------
 function monitorPositionsWithLivePrice(currentPrice) {
   if (!currentPrice || !db.openPositions.length) return;
   let stateChanged = false;
@@ -652,9 +646,8 @@ function monitorPositionsWithLivePrice(currentPrice) {
     const slDist = Math.abs(pos.entry - pos.slOriginal);
     const currentMove = isBuy ? currentPrice - pos.entry : pos.entry - currentPrice;
     const currentR = slDist > 0 ? currentMove / slDist : 0;
-    const movePips = currentMove * 10; // XAU/USD: 0.10 = 1 pip
+    const movePips = currentMove * 10;
 
-    // Kalkulasi floating USD konsisten per lot (0.01 lot * 1 pip = $0.01 untuk XAU standar)
     const floatingUsd = Number((movePips * Number(pos.lot || 0.01) * 0.1).toFixed(2));
 
     pos.currentPrice = currentPrice;
@@ -667,7 +660,6 @@ function monitorPositionsWithLivePrice(currentPrice) {
       continue;
     }
 
-    // Profit dikit langsung close otomatis
     const hitQuickProfit =
       quickCloseEnabled &&
       floatingUsd > 0 &&
@@ -728,7 +720,6 @@ function monitorPositionsWithLivePrice(currentPrice) {
   }
 }
 
-// ---------- HTTP SERVER & ROUTER NATIVE NODE.JS ----------
 const server = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
@@ -744,7 +735,6 @@ const server = http.createServer(async (req, res) => {
   const pathname = urlObj.pathname;
 
   try {
-    // 1. Health Check & Root
     if (req.method === "GET" && pathname === "/health") {
       return sendJson(res, 200, { ok: true, status: "HEALTHY" });
     }
@@ -764,7 +754,16 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 2. Endpoint MT5 Heartbeat
+    // Reset Jurnal & Hapus Semua Data Transaksi/Posisi
+    if (req.method === "POST" && pathname === "/api/journal/reset") {
+      db.journal = [];
+      db.openPositions = [];
+      db.balance = Number(db.initialBalance || 10000);
+      saveState(db);
+      console.log(`[RESET] Semua data jurnal & posisi dihapus. Balance kembali ke $${db.balance}`);
+      return sendJson(res, 200, { ok: true, state: db });
+    }
+
     if (req.method === "POST" && pathname === "/api/mt5/heartbeat") {
       const { livePrice, spreadPips, balance, syncBalance } = await readJsonBody(req);
       if (typeof livePrice === "number" && livePrice > 0) {
@@ -781,7 +780,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    // 3. Endpoint MT5 Signal & Order
     if (req.method === "POST" && pathname === "/api/mt5/signal") {
       const p = await readJsonBody(req);
       const tfLabel = String(p.timeframe || "M1").toUpperCase();
@@ -848,7 +846,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    // 4. Endpoint MT5 ProfitLock
     if (req.method === "POST" && pathname === "/api/mt5/trade-locked") {
       const { ticket, slCurrent, lockSecureR } = await readJsonBody(req);
       const id = String(ticket || "");
@@ -862,7 +859,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    // 5. Endpoint MT5 Trade Closed
     if (req.method === "POST" && pathname === "/api/mt5/trade-closed") {
       const p = await readJsonBody(req);
       const id = String(p.ticket || "");
@@ -896,7 +892,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    // 6. Endpoint Import Backtest MT5
     if (req.method === "POST" && pathname === "/api/import-backtest") {
       const { trades, replaceExisting } = await readJsonBody(req);
       if (!Array.isArray(trades) || !trades.length) {
@@ -928,7 +923,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, importedCount: normalized.length, state: db });
     }
 
-    // 7. Endpoint Login Website
     if (req.method === "POST" && pathname === "/api/login") {
       const { email, password } = await readJsonBody(req);
       if (
@@ -940,7 +934,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, message: "Email atau password tidak valid." });
     }
 
-    // 8. Endpoint State Website
     if (req.method === "GET" && pathname === "/api/state") {
       const tf = String(urlObj.searchParams.get("tf") || "1");
       const bars = await getLiveBars(tf);
@@ -963,7 +956,6 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 9. Endpoint Simpan Pengaturan
     if (req.method === "POST" && pathname === "/api/settings") {
       const { riskConfig, sessionConfig, newsConfig, initialBalance, currentSpreadPips } =
         await readJsonBody(req);
@@ -984,7 +976,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, state: db });
     }
 
-    // 10. Endpoint Mode Auto / Pause
     if (req.method === "POST" && pathname === "/api/mode") {
       const { isAutoExec, isPaused } = await readJsonBody(req);
       if (typeof isAutoExec === "boolean") db.isAutoExec = isAutoExec;
@@ -993,13 +984,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, state: db });
     }
 
-    // 11. Endpoint Trigger Siklus 1 Menit Manual
     if (req.method === "POST" && pathname === "/api/ai/run-now") {
       await runOneMinuteGeminiCycle();
       return sendJson(res, 200, { ok: true, state: db });
     }
 
-    // 12. Endpoint Order Manual Website (Buka 5 entry sekaligus)
     if (req.method === "POST" && pathname === "/api/trade/manual") {
       const { action, timeframe } = await readJsonBody(req);
       const tfLabel = timeframe || "M1";
@@ -1039,7 +1028,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, state: db });
     }
 
-    // 13. Endpoint Tutup Posisi Manual
     if (req.method === "POST" && pathname === "/api/trade/close") {
       const { id } = await readJsonBody(req);
       const bars = await getLiveBars("1");
@@ -1087,7 +1075,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, state: db });
     }
 
-    // 14. Endpoint AI Signal Umum
     if (req.method === "POST" && pathname === "/api/ai-signal") {
       const payload = await readJsonBody(req);
       const tfLabel = String(payload.timeframe || "M1").toUpperCase();
@@ -1120,7 +1107,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, state: db });
     }
 
-    // 15. Sajikan File Statis Frontend Jika Ada
     if (req.method === "GET") {
       const safeRelPath = path.normalize(pathname).replace(/^(\.\.[\/\\])+/, "");
       const filePath = path.join(__dirname, safeRelPath);

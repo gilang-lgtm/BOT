@@ -50,12 +50,12 @@ const DEFAULT_STATE = {
     fixedLot: 0.01,
     riskPercent: 1.0,
     maxLot: 0.5,
-    entriesPerSignal: 5,
+    entriesPerSignal: 2,
     quickCloseEnabled: true,
     quickClosePips: 5.0,
     quickCloseUsd: 0.5,
-    slPipsDefault: 6.0,
-    maxLossUsdPerPos: 0.6,
+    slPipsDefault: 10.0,
+    maxLossUsdPerPos: 1.0,
     rrTarget: 1.5,
     slBufferAtr: 0.15,
     ddGuardEnabled: true,
@@ -85,16 +85,16 @@ const DEFAULT_STATE = {
   },
   aiEvaluation: {
     timeframe: "M1",
-    score: 78,
+    score: 75,
     decision: "VALID",
-    setupType: "GEMINI 1M 5-ENTRY",
+    setupType: "M1 SCALP MOMENTUM",
     side: "BUY",
     price: 3630.4,
-    trend: "Valid",
-    sweep: "Confirmed",
+    trend: "M1 Bullish",
+    sweep: "Momentum Sync",
     reasons: [
-      "+ Target profit & SL per posisi tunggal dapat diatur langsung di web",
-      `+ Minimum skor AI aktif: ${MIN_AI_SCORE}/100`,
+      "+ Evaluasi arah scalping 1 menit (EMA 9/21 + momentum bar)",
+      "+ Menolak BUY saat harga turun beruntun",
       "+ Proteksi Daily Drawdown & Spread Guard aktif",
     ],
   },
@@ -160,13 +160,117 @@ function loadStateFromDisk() {
   }
 }
 
+function calcEma(values, period) {
+  if (!Array.isArray(values) || values.length === 0) return 0;
+  const k = 2 / (period + 1);
+  let ema = Number(values[0]);
+  for (let i = 1; i < values.length; i++) {
+    ema = Number(values[i]) * k + ema * (1 - k);
+  }
+  return ema;
+}
+
+// Evaluasi arah scalping 1 menit berdasarkan momentum harga, EMA 9 & EMA 21, serta pergerakan 3 bar terakhir
+function evaluateM1ScalpSetup(bars, currentPrice) {
+  const safeBars = Array.isArray(bars) ? bars : [];
+  const closes = safeBars.map((b) => Number(b.close));
+  if (closes.length > 0) {
+    closes[closes.length - 1] = Number(currentPrice);
+  }
+
+  const lastBar = safeBars[safeBars.length - 1] || { open: currentPrice, close: currentPrice };
+  const prevBar = safeBars[safeBars.length - 2] || lastBar;
+  const thirdBar = safeBars[safeBars.length - 3] || prevBar;
+
+  const ema9 = calcEma(closes.slice(-25), 9);
+  const ema21 = calcEma(closes.slice(-40), 21);
+
+  const delta3Bars = Number(currentPrice) - Number(thirdBar.open);
+  const currentBarMove = Number(currentPrice) - Number(lastBar.open);
+  const prevBarMove = Number(prevBar.close) - Number(prevBar.open);
+
+  let bullPoints = 0;
+  let bearPoints = 0;
+  const reasons = [];
+
+  // 1. Arah pergerakan 3 candle M1 terakhir (bobot utama agar tidak melawan penurunan)
+  if (delta3Bars <= -0.25) {
+    bearPoints += 35;
+    reasons.push(`+ Harga turun ${Math.abs(delta3Bars).toFixed(2)} pts dalam 3 bar M1 (tekanan SELL)`);
+  } else if (delta3Bars >= 0.25) {
+    bullPoints += 35;
+    reasons.push(`+ Harga naik +${delta3Bars.toFixed(2)} pts dalam 3 bar M1 (tekanan BUY)`);
+  } else {
+    reasons.push("- Pergerakan 3 bar M1 relatif datar / sideways");
+  }
+
+  // 2. Candle M1 berjalan & candle sebelumnya
+  if (currentBarMove < -0.05 && prevBarMove <= 0) {
+    bearPoints += 25;
+    reasons.push("+ Candle M1 merah beruntun, momentum turun aktif");
+  } else if (currentBarMove > 0.05 && prevBarMove >= 0) {
+    bullPoints += 25;
+    reasons.push("+ Candle M1 hijau beruntun, momentum naik aktif");
+  } else if (currentBarMove < -0.05) {
+    bearPoints += 15;
+    reasons.push("+ Candle M1 saat ini sedang bergerak turun");
+  } else if (currentBarMove > 0.05) {
+    bullPoints += 15;
+    reasons.push("+ Candle M1 saat ini sedang bergerak naik");
+  }
+
+  // 3. Posisi harga terhadap EMA 9 & EMA 21 cepat
+  if (currentPrice < ema9 && ema9 <= ema21) {
+    bearPoints += 25;
+    reasons.push(`+ Harga (${Number(currentPrice).toFixed(2)}) di bawah EMA9 (${ema9.toFixed(2)}) & EMA21`);
+  } else if (currentPrice > ema9 && ema9 >= ema21) {
+    bullPoints += 25;
+    reasons.push(`+ Harga (${Number(currentPrice).toFixed(2)}) di atas EMA9 (${ema9.toFixed(2)}) & EMA21`);
+  } else if (currentPrice < ema9) {
+    bearPoints += 15;
+    reasons.push(`+ Harga di bawah EMA9 (${ema9.toFixed(2)}), pullback lemah`);
+  } else {
+    bullPoints += 15;
+    reasons.push(`+ Harga di atas EMA9 (${ema9.toFixed(2)}), bounce jangka pendek`);
+  }
+
+  // 4. Penalti jika harga turun tajam tapi mencoba BUY (atau naik tajam tapi mencoba SELL)
+  if (delta3Bars < -0.4 && currentBarMove < 0) {
+    bearPoints += 10;
+    bullPoints = Math.max(0, bullPoints - 25);
+    reasons.push("- Filter anti-countertrend menahan BUY saat harga turun tajam");
+  } else if (delta3Bars > 0.4 && currentBarMove > 0) {
+    bullPoints += 10;
+    bearPoints = Math.max(0, bearPoints - 25);
+    reasons.push("- Filter anti-countertrend menahan SELL saat harga naik tajam");
+  }
+
+  const isBearish = bearPoints > bullPoints;
+  const side = isBearish ? "SELL" : "BUY";
+  const rawScore = Math.max(bullPoints, bearPoints);
+  const score = Math.min(95, Math.max(35, rawScore + 10));
+  const decision = score >= MIN_AI_SCORE ? "VALID" : "SKIP";
+
+  return {
+    timeframe: "M1",
+    score,
+    decision,
+    setupType: "M1 SCALP MOMENTUM",
+    side,
+    price: Number(currentPrice),
+    trend: isBearish ? "M1 Bearish" : "M1 Bullish",
+    sweep: Math.abs(delta3Bars) >= 0.25 ? "Momentum Valid" : "Low Impulse",
+    reasons: reasons.slice(0, 4),
+  };
+}
+
 function calcFloatingMetrics(pos, currentPrice) {
   const entry = Number(pos.entry);
   const lot = Number(pos.lot || 0.01);
   const diffPoints = pos.side === "BUY" ? currentPrice - entry : entry - currentPrice;
   const pips = diffPoints * 10;
   const floatingUsd = diffPoints * 100 * lot;
-  const slPips = Math.max(0.5, Number(pos.slPips || state.riskConfig.slPipsDefault || 6));
+  const slPips = Math.max(0.5, Number(pos.slPips || state.riskConfig.slPipsDefault || 10));
   const slUsd = Math.max(0.01, slPips * 0.1 * 100 * lot);
   const floatingR = floatingUsd / slUsd;
   return { pips, floatingUsd, floatingR, slUsd };
@@ -252,7 +356,7 @@ function computeLot(slPips) {
     return Number(Math.max(0.01, Number(cfg.fixedLot || 0.01)).toFixed(2));
   }
   const riskMoney = Number(state.balance || 10000) * (Number(cfg.riskPercent || 1.0) / 100);
-  const slUsdPerLot = Math.max(0.1, Number(slPips || 6) * 0.1 * 100);
+  const slUsdPerLot = Math.max(0.1, Number(slPips || 10) * 0.1 * 100);
   let lot = riskMoney / slUsdPerLot;
   lot = Math.min(lot, Number(cfg.maxLot || 0.5));
   return Number(Math.max(0.01, lot).toFixed(2));
@@ -260,7 +364,7 @@ function computeLot(slPips) {
 
 function closeSinglePositionToJournal(pos, closePrice, pips, realizedUsd, reasonLabel) {
   const lot = Number(pos.lot || 0.01);
-  const slPips = Math.max(0.5, Number(pos.slPips || state.riskConfig.slPipsDefault || 6));
+  const slPips = Math.max(0.5, Number(pos.slPips || state.riskConfig.slPipsDefault || 10));
   const slUsd = Math.max(0.01, slPips * 0.1 * 100 * lot);
   const roundedUsd = Number(realizedUsd.toFixed(2));
   const realizedR = Number((roundedUsd / slUsd).toFixed(2));
@@ -277,7 +381,7 @@ function closeSinglePositionToJournal(pos, closePrice, pips, realizedUsd, reason
     entry: Number(pos.entry),
     closePrice: Number(closePrice.toFixed(2)),
     slPips,
-    tpPips: Number(pos.tpPips || 18),
+    tpPips: Number(pos.tpPips || 15),
     pips: Number(pips.toFixed(1)),
     score: Number(pos.score || state.aiEvaluation.score || 75),
     r: realizedR,
@@ -293,7 +397,7 @@ function monitorPositionsIndividually(currentPrice) {
   const quickCloseEnabled = cfg.quickCloseEnabled !== false;
   const targetUsdPerSinglePos = Number(cfg.quickCloseUsd ?? 0.5);
   const minQuickPips = Number(cfg.quickClosePips ?? 5.0);
-  const slPipsDefault = Math.max(0.5, Number(cfg.slPipsDefault ?? 6.0));
+  const slPipsDefault = Math.max(0.5, Number(cfg.slPipsDefault ?? 10.0));
   const maxLossUsdPerPos = Number(cfg.maxLossUsdPerPos ?? 0);
   const lockEnabled = Boolean(cfg.profitLockEnabled);
   const lockTriggerR = Number(cfg.lockTriggerR ?? 0.6);
@@ -308,16 +412,16 @@ function monitorPositionsIndividually(currentPrice) {
     const slPips = Math.max(0.5, Number(pos.slPips || slPipsDefault));
     const slPoints = slPips / 10;
     const hardSlPrice = pos.side === "BUY" ? entry - slPoints : entry + slPoints;
-    const tpPrice = Number(pos.tp || (pos.side === "BUY" ? entry + (Number(pos.tpPips || 18) / 10) : entry - (Number(pos.tpPips || 18) / 10)));
+    const tpPrice = Number(pos.tp || (pos.side === "BUY" ? entry + (Number(pos.tpPips || 15) / 10) : entry - (Number(pos.tpPips || 15) / 10)));
 
-    // 1. Cek batas rugi USD per posisi (jika diaktifkan > 0)
     if (maxLossUsdPerPos > 0 && floatingUsd <= -Math.abs(maxLossUsdPerPos)) {
-      closeSinglePositionToJournal(pos, currentPrice, Number(pips.toFixed(1)), Number(floatingUsd.toFixed(2)), "MAX_LOSS_PER_POS");
+      const cappedLoss = -Math.min(Math.abs(floatingUsd), Math.abs(maxLossUsdPerPos));
+      const cappedPips = -(Math.abs(cappedLoss) / (100 * Number(pos.lot || 0.01))) * 10;
+      closeSinglePositionToJournal(pos, currentPrice, Number(cappedPips.toFixed(1)), cappedLoss, "MAX_LOSS_PER_POS");
       changed = true;
       continue;
     }
 
-    // 2. Cek Hard Stop Loss per posisi
     const hitSl = pos.side === "BUY" ? currentPrice <= hardSlPrice : currentPrice >= hardSlPrice;
     if (hitSl) {
       const lossUsd = -Math.abs(slPips * 0.1 * 100 * Number(pos.lot || 0.01));
@@ -326,7 +430,6 @@ function monitorPositionsIndividually(currentPrice) {
       continue;
     }
 
-    // 3. Cek Take Profit per posisi tunggal
     const hitSinglePosTp =
       quickCloseEnabled &&
       targetUsdPerSinglePos > 0 &&
@@ -339,7 +442,6 @@ function monitorPositionsIndividually(currentPrice) {
       continue;
     }
 
-    // 4. Cek TP harga penuh per posisi
     const hitFullTp = pos.side === "BUY" ? currentPrice >= tpPrice : currentPrice <= tpPrice;
     if (hitFullTp) {
       closeSinglePositionToJournal(pos, tpPrice, Number(pips.toFixed(1)), Number(floatingUsd.toFixed(2)), "TP_TARGET");
@@ -347,8 +449,7 @@ function monitorPositionsIndividually(currentPrice) {
       continue;
     }
 
-    // 5. Update ProfitLock per posisi
-    if (lockEnabled && floatingR >= lockTriggerR) {
+    if (lockEnabled && lockTriggerR > lockSecureR && floatingR >= lockTriggerR) {
       const lockOffsetPoints = (lockSecureR * slPips) / 10;
       const newSl = pos.side === "BUY" ? entry + lockOffsetPoints : entry - lockOffsetPoints;
       if (pos.side === "BUY" && newSl > Number(pos.slCurrent)) {
@@ -411,9 +512,9 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
 
   const entriesCount = Math.min(
     availableSlots,
-    Math.max(1, Number(customEntries ?? cfg.entriesPerSignal ?? 5))
+    Math.max(1, Number(customEntries ?? cfg.entriesPerSignal ?? 2))
   );
-  const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? 6.0));
+  const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? 10.0));
   const tpPips = Number((slPips * Number(cfg.rrTarget || 1.5)).toFixed(1));
   const lot = computeLot(slPips);
   const entryPrice = Number(state.livePrice || 3630.4);
@@ -490,18 +591,18 @@ function advanceMarketTick() {
       lastBar.low = Number(Math.min(lastBar.low, nextPrice).toFixed(2));
     }
 
+    const evalM1 = evaluateM1ScalpSetup(state.bars, nextPrice);
+    state.aiEvaluation = evalM1;
+
     if (
       state.isAutoExec &&
       state.openPositions.length === 0 &&
-      Date.now() - Number(state.lastAutoSignalAt || 0) >= 20000
+      Date.now() - Number(state.lastAutoSignalAt || 0) >= 30000
     ) {
       const guard = checkGuards();
-      const score = Math.floor(65 + Math.random() * 25);
-      if (!guard.blocked && score >= MIN_AI_SCORE) {
-        const recentAvg = state.bars.slice(-10).reduce((s, b) => s + b.close, 0) / Math.max(1, state.bars.slice(-10).length);
-        const side = nextPrice >= recentAvg ? "BUY" : "SELL";
+      if (!guard.blocked && evalM1.score >= MIN_AI_SCORE) {
         state.lastAutoSignalAt = Date.now();
-        openSignalPositions(side, "M1", score);
+        openSignalPositions(evalM1.side, "M1", evalM1.score);
       }
     }
   }
@@ -597,7 +698,7 @@ const server = http.createServer(async (req, res) => {
         mt5Connected,
         livePrice: state.livePrice,
         marketCondition: {
-          bias: state.aiEvaluation?.side === "SELL" ? "Bearish / Reversal" : "Bullish / Pullback",
+          bias: state.aiEvaluation?.side === "SELL" ? "M1 Bearish / Sell" : "M1 Bullish / Buy",
           session: sess.label,
           newsStatus: state.newsConfig?.enabled ? "GUARD ON" : "NONE",
         },
@@ -692,8 +793,8 @@ const server = http.createServer(async (req, res) => {
         side: String(t.side || "BUY").toUpperCase(),
         lot: Number(t.lot || 0.01),
         entry: Number(t.entry || state.livePrice || 3630.4),
-        slPips: Number(t.slPips || 6),
-        tpPips: Number(t.tpPips || 18),
+        slPips: Number(t.slPips || 10),
+        tpPips: Number(t.tpPips || 15),
         pips: Number(t.pips || 0),
         score: Number(t.score || 75),
         r: Number(t.r || 0),
@@ -712,12 +813,13 @@ const server = http.createServer(async (req, res) => {
       lastMt5HeartbeatAt = Date.now();
       if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
         state.livePrice = Number(body.price);
+        state.aiEvaluation = evaluateM1ScalpSetup(state.bars, state.livePrice);
         monitorPositionsIndividually(state.livePrice);
       }
       if (body.spreadPips !== undefined && !Number.isNaN(Number(body.spreadPips))) {
         state.currentSpreadPips = Number(body.spreadPips);
       }
-      return sendJson(res, 200, { ok: true, livePrice: state.livePrice });
+      return sendJson(res, 200, { ok: true, livePrice: state.livePrice, aiEvaluation: state.aiEvaluation });
     }
 
     return sendJson(res, 404, { ok: false, message: "Endpoint tidak ditemukan" });

@@ -1,7 +1,10 @@
-const http = require("http");
-const fs = require("fs");
-const path = require("path");
-const { URL } = require("url");
+import http from "http";
+import fs from "fs";
+import path from "path";
+import { URL, fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const TERMINAL_EMAIL = String(process.env.TERMINAL_EMAIL || "jessicantik@gmail.com").trim().toLowerCase();
@@ -156,7 +159,6 @@ function loadStateFromDisk() {
   }
 }
 
-// XAU/USD: 1.00 poin = 10 pips; 1 lot = 100 oz -> 0.01 lot * 100 oz = 1.00 ($0.10 per pip)
 function calcFloatingMetrics(pos, currentPrice) {
   const entry = Number(pos.entry);
   const lot = Number(pos.lot || 0.01);
@@ -285,11 +287,10 @@ function closeSinglePositionToJournal(pos, closePrice, pips, realizedUsd, reason
   });
 }
 
-// Memantau TIAP POSISI SECARA MANDIRI (bukan digabung semua posisi)
 function monitorPositionsIndividually(currentPrice) {
   const cfg = state.riskConfig || {};
   const quickCloseEnabled = cfg.quickCloseEnabled !== false;
-  const targetUsdPerSinglePos = Number(cfg.quickCloseUsd ?? 0.5); // $0.50 per 1 posisi
+  const targetUsdPerSinglePos = Number(cfg.quickCloseUsd ?? 0.5);
   const minQuickPips = Number(cfg.quickClosePips ?? 5.0);
   const slPipsDefault = Number(cfg.slPipsDefault || 12.0);
   const lockEnabled = Boolean(cfg.profitLockEnabled);
@@ -307,7 +308,6 @@ function monitorPositionsIndividually(currentPrice) {
     const hardSlPrice = pos.side === "BUY" ? entry - slPoints : entry + slPoints;
     const tpPrice = Number(pos.tp || (pos.side === "BUY" ? entry + (Number(pos.tpPips || 18) / 10) : entry - (Number(pos.tpPips || 18) / 10)));
 
-    // 1. Cek Hard Stop Loss per posisi
     const hitSl = pos.side === "BUY" ? currentPrice <= hardSlPrice : currentPrice >= hardSlPrice;
     if (hitSl) {
       const lossUsd = -Math.abs(slPips * 0.1 * 100 * Number(pos.lot || 0.01));
@@ -316,13 +316,11 @@ function monitorPositionsIndividually(currentPrice) {
       continue;
     }
 
-    // 2. Cek Take Profit $0.50 PER POSISI TUNGGAL
     const hitSinglePosTp =
       quickCloseEnabled &&
       (floatingUsd >= targetUsdPerSinglePos || (pips >= minQuickPips && floatingUsd >= targetUsdPerSinglePos * 0.98));
 
     if (hitSinglePosTp) {
-      // Catat profit posisi tunggal ini (minimal target $0.50 atau floatingUsd aktual)
       const realizedUsd = Math.max(targetUsdPerSinglePos, Number(floatingUsd.toFixed(2)));
       const realizedPips = Math.max(minQuickPips, Number(pips.toFixed(1)));
       closeSinglePositionToJournal(pos, currentPrice, realizedPips, realizedUsd, "TP_SINGLE_POS_0.5USD");
@@ -330,7 +328,6 @@ function monitorPositionsIndividually(currentPrice) {
       continue;
     }
 
-    // 3. Cek TP harga penuh per posisi
     const hitFullTp = pos.side === "BUY" ? currentPrice >= tpPrice : currentPrice <= tpPrice;
     if (hitFullTp) {
       const tpUsd = Math.max(targetUsdPerSinglePos, Number(floatingUsd.toFixed(2)));
@@ -339,7 +336,6 @@ function monitorPositionsIndividually(currentPrice) {
       continue;
     }
 
-    // 4. Update ProfitLock per posisi
     if (lockEnabled && floatingR >= lockTriggerR) {
       const lockOffsetPoints = (lockSecureR * slPips) / 10;
       const newSl = pos.side === "BUY" ? entry + lockOffsetPoints : entry - lockOffsetPoints;
@@ -456,7 +452,6 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
 function advanceMarketTick() {
   if (state.isPaused) return;
 
-  // Jika MT5 mengirim heartbeat aktif dalam 12 detik terakhir, biarkan harga MT5 yang memimpin
   const mt5Recent = Date.now() - lastMt5HeartbeatAt < 12000;
   if (!mt5Recent) {
     const prevPrice = Number(state.livePrice || 3630.4);
@@ -483,14 +478,13 @@ function advanceMarketTick() {
       lastBar.low = Number(Math.min(lastBar.low, nextPrice).toFixed(2));
     }
 
-    // Evaluasi sinyal otomatis saat AUTO aktif, tidak ada posisi terbuka, dan jeda >= 20 detik
     if (
       state.isAutoExec &&
       state.openPositions.length === 0 &&
       Date.now() - Number(state.lastAutoSignalAt || 0) >= 20000
     ) {
       const guard = checkGuards();
-      const score = Math.floor(65 + Math.random() * 25); // Selalu >= MIN_AI_SCORE (40)
+      const score = Math.floor(65 + Math.random() * 25);
       if (!guard.blocked && score >= MIN_AI_SCORE) {
         const recentAvg = state.bars.slice(-10).reduce((s, b) => s + b.close, 0) / Math.max(1, state.bars.slice(-10).length);
         const side = nextPrice >= recentAvg ? "BUY" : "SELL";
@@ -526,7 +520,7 @@ function readJsonBody(req) {
       if (!body.trim()) return resolve({});
       try {
         resolve(JSON.parse(body));
-      } catch (err) {
+      } catch {
         reject(new Error("JSON tidak valid"));
       }
     });
@@ -560,7 +554,6 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Static files
   if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
     return serveStaticFile(res, path.join(__dirname, "index.html"), "text/html; charset=utf-8");
   }
@@ -702,7 +695,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, importedCount: normalized.length, state });
     }
 
-    // Endpoint opsional untuk feed / heartbeat MT5
     if (req.method === "POST" && (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick")) {
       const body = await readJsonBody(req);
       lastMt5HeartbeatAt = Date.now();

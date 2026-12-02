@@ -9,8 +9,15 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const TERMINAL_EMAIL = String(process.env.TERMINAL_EMAIL || "jessicantik@gmail.com").trim().toLowerCase();
 const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicantik");
-const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 40);
+const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
 const STATE_FILE_PATH = process.env.STATE_FILE_PATH || path.join(__dirname, "data", "terminal-state.json");
+const LOG_FILE_PATH = process.env.LOG_FILE_PATH || path.join(path.dirname(STATE_FILE_PATH), "terminal-events.log");
+const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
+
+// Konfigurasi feed harga live
+const LIVE_PRICE_API_KEY = String(process.env.LIVE_PRICE_API_KEY || "").trim();
+const LIVE_PRICE_PROVIDER = String(process.env.LIVE_PRICE_PROVIDER || "twelvedata").trim().toLowerCase();
+const LIVE_POLL_INTERVAL_MS = Math.max(3000, Number(process.env.LIVE_POLL_INTERVAL_MS || 5000));
 
 function getTodayIsoWib() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
@@ -18,6 +25,50 @@ function getTodayIsoWib() {
 
 function getNowTimeWib() {
   return new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false }).slice(0, 5);
+}
+
+function getTimestampWibFull() {
+  return new Date().toLocaleString("id-ID", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+// Pencatat log ke console VPS & file log persisten
+function writeVpsLog(level, category, message, meta = null) {
+  const ts = getTimestampWibFull();
+  const metaStr = meta && typeof meta === "object" ? ` ${JSON.stringify(meta)}` : "";
+  const line = `[${ts} WIB] [${level.toUpperCase()}] [${category}] ${message}${metaStr}`;
+
+  if (level.toUpperCase() === "ERROR") {
+    console.error(line);
+  } else {
+    console.log(line);
+  }
+
+  try {
+    const logDir = path.dirname(LOG_FILE_PATH);
+    if (!fs.existsSync(logDir)) {
+      fs.mkdirSync(logDir, { recursive: true });
+    }
+    if (fs.existsSync(LOG_FILE_PATH)) {
+      const stat = fs.statSync(LOG_FILE_PATH);
+      if (stat.size >= MAX_LOG_BYTES) {
+        const archivePath = `${LOG_FILE_PATH}.prev`;
+        if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath);
+        fs.renameSync(LOG_FILE_PATH, archivePath);
+      }
+    }
+    fs.appendFileSync(LOG_FILE_PATH, `${line}\n`, "utf8");
+  } catch (err) {
+    console.error(`[${ts} WIB] [ERROR] [LOG_FILE] Gagal menulis log ke disk: ${err.message}`);
+  }
 }
 
 function createInitialBars(basePrice = 3630.0, count = 80) {
@@ -85,17 +136,17 @@ const DEFAULT_STATE = {
   },
   aiEvaluation: {
     timeframe: "M1",
-    score: 75,
+    score: 65,
     decision: "VALID",
-    setupType: "M1 SCALP MOMENTUM",
+    setupType: "M1 CANDLE + STRUCTURE",
     side: "BUY",
     price: 3630.4,
     trend: "M1 Bullish",
-    sweep: "Momentum Sync",
+    sweep: "Candle Filter",
     reasons: [
-      "+ Evaluasi arah scalping 1 menit (EMA 9/21 + momentum bar)",
-      "+ Menolak BUY saat harga turun beruntun",
-      "+ Proteksi Daily Drawdown & Spread Guard aktif",
+      "+ Analisa detail badan candle, wick penolakan, & swing high/low M1",
+      `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
+      "+ Log VPS & proteksi risiko aktif",
     ],
   },
   bars: createInitialBars(3630.4, 80),
@@ -106,6 +157,8 @@ const DEFAULT_STATE = {
 
 let state = JSON.parse(JSON.stringify(DEFAULT_STATE));
 let lastMt5HeartbeatAt = 0;
+let lastExternalLiveAt = 0;
+let liveFeedSource = "SIMULATION";
 
 function saveStateToDisk() {
   try {
@@ -117,7 +170,7 @@ function saveStateToDisk() {
     fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
     fs.renameSync(tmpPath, STATE_FILE_PATH);
   } catch (err) {
-    console.error("Gagal menyimpan state ke disk:", err.message);
+    writeVpsLog("ERROR", "STATE_DISK", "Gagal menyimpan state ke disk", { error: err.message });
   }
 }
 
@@ -151,12 +204,18 @@ function loadStateFromDisk() {
       }
       if (!Array.isArray(state.openPositions)) state.openPositions = [];
       if (!Array.isArray(state.journal)) state.journal = [];
-      console.log(`State dimuat dari ${STATE_FILE_PATH} (Journal: ${state.journal.length}, Open: ${state.openPositions.length})`);
+      writeVpsLog("INFO", "STATE_DISK", "State berhasil dimuat dari disk", {
+        path: STATE_FILE_PATH,
+        journalCount: state.journal.length,
+        openCount: state.openPositions.length,
+        balance: state.balance,
+      });
     } else {
       saveStateToDisk();
+      writeVpsLog("INFO", "STATE_DISK", "File state baru dibuat dengan konfigurasi default", { path: STATE_FILE_PATH });
     }
   } catch (err) {
-    console.error("Gagal memuat state dari disk, memakai default:", err.message);
+    writeVpsLog("ERROR", "STATE_DISK", "Gagal memuat state dari disk, memakai default", { error: err.message });
   }
 }
 
@@ -170,96 +229,129 @@ function calcEma(values, period) {
   return ema;
 }
 
-// Evaluasi arah scalping 1 menit berdasarkan momentum harga, EMA 9 & EMA 21, serta pergerakan 3 bar terakhir
+// Evaluasi M1 yang lebih teliti membaca kualitas candle (body, wick, swing high/low, & posisi terhadap EMA)
 function evaluateM1ScalpSetup(bars, currentPrice) {
   const safeBars = Array.isArray(bars) ? bars : [];
+  const price = Number(currentPrice);
   const closes = safeBars.map((b) => Number(b.close));
   if (closes.length > 0) {
-    closes[closes.length - 1] = Number(currentPrice);
+    closes[closes.length - 1] = price;
   }
 
-  const lastBar = safeBars[safeBars.length - 1] || { open: currentPrice, close: currentPrice };
-  const prevBar = safeBars[safeBars.length - 2] || lastBar;
-  const thirdBar = safeBars[safeBars.length - 3] || prevBar;
+  const recentClosedBars = safeBars.slice(-12, -1);
+  const lastClosed = safeBars[safeBars.length - 2] || safeBars[safeBars.length - 1] || {
+    open: price,
+    high: price,
+    low: price,
+    close: price,
+  };
+  const prevClosed = safeBars[safeBars.length - 3] || lastClosed;
+  const liveBar = safeBars[safeBars.length - 1] || lastClosed;
 
   const ema9 = calcEma(closes.slice(-25), 9);
-  const ema21 = calcEma(closes.slice(-40), 21);
+  const ema21 = calcEma(closes.slice(-45), 21);
 
-  const delta3Bars = Number(currentPrice) - Number(thirdBar.open);
-  const currentBarMove = Number(currentPrice) - Number(lastBar.open);
-  const prevBarMove = Number(prevBar.close) - Number(prevBar.open);
+  const swingHigh = recentClosedBars.length
+    ? Math.max(...recentClosedBars.map((b) => Number(b.high)))
+    : Number(lastClosed.high);
+  const swingLow = recentClosedBars.length
+    ? Math.min(...recentClosedBars.map((b) => Number(b.low)))
+    : Number(lastClosed.low);
 
-  let bullPoints = 0;
-  let bearPoints = 0;
+  // Metrik detail candle terakhir yang sudah close
+  const cOpen = Number(lastClosed.open);
+  const cClose = Number(lastClosed.close);
+  const cHigh = Number(lastClosed.high);
+  const cLow = Number(lastClosed.low);
+  const bodySize = Math.abs(cClose - cOpen);
+  const totalRange = Math.max(0.01, cHigh - cLow);
+  const bodyRatio = bodySize / totalRange;
+  const upperWick = Math.max(0, cHigh - Math.max(cOpen, cClose));
+  const lowerWick = Math.max(0, Math.min(cOpen, cClose) - cLow);
+  const isBullCandle = cClose > cOpen;
+  const isBearCandle = cClose < cOpen;
+
+  // Arah candle yang sedang berjalan
+  const liveMove = price - Number(liveBar.open);
+  const prevMove = Number(prevClosed.close) - Number(prevClosed.open);
+
+  let bullScore = 15;
+  let bearScore = 15;
   const reasons = [];
 
-  // 1. Arah pergerakan 3 candle M1 terakhir (bobot utama agar tidak melawan penurunan)
-  if (delta3Bars <= -0.25) {
-    bearPoints += 35;
-    reasons.push(`+ Harga turun ${Math.abs(delta3Bars).toFixed(2)} pts dalam 3 bar M1 (tekanan SELL)`);
-  } else if (delta3Bars >= 0.25) {
-    bullPoints += 35;
-    reasons.push(`+ Harga naik +${delta3Bars.toFixed(2)} pts dalam 3 bar M1 (tekanan BUY)`);
+  // 1. Kualitas badan & arah candle M1 yang baru selesai (close)
+  if (isBullCandle && bodyRatio >= 0.55 && bodySize >= 0.15) {
+    bullScore += 22;
+    reasons.push(`+ Candle M1 close bullish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
+  } else if (isBearCandle && bodyRatio >= 0.55 && bodySize >= 0.15) {
+    bearScore += 22;
+    reasons.push(`+ Candle M1 close bearish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
   } else {
-    reasons.push("- Pergerakan 3 bar M1 relatif datar / sideways");
+    reasons.push("- Candle M1 terakhir doji / body kecil (kurang dorongan)");
   }
 
-  // 2. Candle M1 berjalan & candle sebelumnya
-  if (currentBarMove < -0.05 && prevBarMove <= 0) {
-    bearPoints += 25;
-    reasons.push("+ Candle M1 merah beruntun, momentum turun aktif");
-  } else if (currentBarMove > 0.05 && prevBarMove >= 0) {
-    bullPoints += 25;
-    reasons.push("+ Candle M1 hijau beruntun, momentum naik aktif");
-  } else if (currentBarMove < -0.05) {
-    bearPoints += 15;
-    reasons.push("+ Candle M1 saat ini sedang bergerak turun");
-  } else if (currentBarMove > 0.05) {
-    bullPoints += 15;
-    reasons.push("+ Candle M1 saat ini sedang bergerak naik");
+  // 2. Penolakan ekor candle (wick rejection) di area ekstrem
+  if (lowerWick > bodySize * 1.3 && lowerWick >= 0.25 && price >= cClose - 0.12) {
+    bullScore += 18;
+    reasons.push(`+ Rejection bawah kuat (${lowerWick.toFixed(2)} pts) menahan penurunan`);
+  }
+  if (upperWick > bodySize * 1.3 && upperWick >= 0.25 && price <= cClose + 0.12) {
+    bearScore += 18;
+    reasons.push(`+ Rejection atas kuat (${upperWick.toFixed(2)} pts) menahan kenaikan`);
   }
 
-  // 3. Posisi harga terhadap EMA 9 & EMA 21 cepat
-  if (currentPrice < ema9 && ema9 <= ema21) {
-    bearPoints += 25;
-    reasons.push(`+ Harga (${Number(currentPrice).toFixed(2)}) di bawah EMA9 (${ema9.toFixed(2)}) & EMA21`);
-  } else if (currentPrice > ema9 && ema9 >= ema21) {
-    bullPoints += 25;
-    reasons.push(`+ Harga (${Number(currentPrice).toFixed(2)}) di atas EMA9 (${ema9.toFixed(2)}) & EMA21`);
-  } else if (currentPrice < ema9) {
-    bearPoints += 15;
-    reasons.push(`+ Harga di bawah EMA9 (${ema9.toFixed(2)}), pullback lemah`);
+  // 3. Struktur tren EMA 9 & EMA 21 + posisi harga terkini
+  if (ema9 > ema21 + 0.06 && price >= ema9 - 0.15) {
+    bullScore += 20;
+    reasons.push(`+ Tren naik M1 rapi (EMA9 ${ema9.toFixed(2)} > EMA21 ${ema21.toFixed(2)})`);
+  } else if (ema9 < ema21 - 0.06 && price <= ema9 + 0.15) {
+    bearScore += 20;
+    reasons.push(`+ Tren turun M1 rapi (EMA9 ${ema9.toFixed(2)} < EMA21 ${ema21.toFixed(2)})`);
   } else {
-    bullPoints += 15;
-    reasons.push(`+ Harga di atas EMA9 (${ema9.toFixed(2)}), bounce jangka pendek`);
+    reasons.push("- Harga jauh dari EMA9 atau EMA9/EMA21 saling silang");
   }
 
-  // 4. Penalti jika harga turun tajam tapi mencoba BUY (atau naik tajam tapi mencoba SELL)
-  if (delta3Bars < -0.4 && currentBarMove < 0) {
-    bearPoints += 10;
-    bullPoints = Math.max(0, bullPoints - 25);
-    reasons.push("- Filter anti-countertrend menahan BUY saat harga turun tajam");
-  } else if (delta3Bars > 0.4 && currentBarMove > 0) {
-    bullPoints += 10;
-    bearPoints = Math.max(0, bearPoints - 25);
-    reasons.push("- Filter anti-countertrend menahan SELL saat harga naik tajam");
+  // 4. Filter anti-ujung swing (hindari SELL tepat di dasar swing / BUY tepat di puncak swing)
+  const nearSwingLow = price <= swingLow + 0.15;
+  const nearSwingHigh = price >= swingHigh - 0.15;
+
+  if (nearSwingLow && liveMove <= 0) {
+    bearScore -= 25;
+    reasons.push(`- Harga dekat swing low ${swingLow.toFixed(2)} (rawan pantulan/SL SELL)`);
+  } else if (!nearSwingLow && isBearCandle && liveMove < 0.1) {
+    bearScore += 12;
   }
 
-  const isBearish = bearPoints > bullPoints;
-  const side = isBearish ? "SELL" : "BUY";
-  const rawScore = Math.max(bullPoints, bearPoints);
-  const score = Math.min(95, Math.max(35, rawScore + 10));
+  if (nearSwingHigh && liveMove >= 0) {
+    bullScore -= 25;
+    reasons.push(`- Harga dekat swing high ${swingHigh.toFixed(2)} (rawan koreksi/SL BUY)`);
+  } else if (!nearSwingHigh && isBullCandle && liveMove > -0.1) {
+    bullScore += 12;
+  }
+
+  // 5. Hindari arah berlawanan saat harga bergerak jelas beruntun
+  if (isBearCandle && prevMove < -0.1 && liveMove < -0.05) {
+    bullScore = Math.max(10, bullScore - 20);
+    reasons.push("- Tekanan turun beruntun aktif, BUY ditahan agar tidak melawan arus");
+  } else if (isBullCandle && prevMove > 0.1 && liveMove > 0.05) {
+    bearScore = Math.max(10, bearScore - 20);
+    reasons.push("- Tekanan naik beruntun aktif, SELL ditahan agar tidak melawan arus");
+  }
+
+  const side = bearScore > bullScore ? "SELL" : "BUY";
+  const rawScore = Math.max(bullScore, bearScore);
+  const score = Math.min(94, Math.max(25, rawScore));
   const decision = score >= MIN_AI_SCORE ? "VALID" : "SKIP";
 
   return {
     timeframe: "M1",
     score,
     decision,
-    setupType: "M1 SCALP MOMENTUM",
+    setupType: "M1 CANDLE + STRUCTURE",
     side,
-    price: Number(currentPrice),
-    trend: isBearish ? "M1 Bearish" : "M1 Bullish",
-    sweep: Math.abs(delta3Bars) >= 0.25 ? "Momentum Valid" : "Low Impulse",
+    price: Number(price.toFixed(2)),
+    trend: side === "SELL" ? "M1 Bearish" : "M1 Bullish",
+    sweep: nearSwingLow ? "Near Swing Low" : nearSwingHigh ? "Near Swing High" : "Candle Verified",
     reasons: reasons.slice(0, 4),
   };
 }
@@ -390,6 +482,21 @@ function closeSinglePositionToJournal(pos, closePrice, pips, realizedUsd, reason
     date: getTodayIsoWib(),
     time: getNowTimeWib(),
   });
+
+  writeVpsLog(
+    roundedUsd >= 0 ? "INFO" : "WARN",
+    "CLOSE_POS",
+    `Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
+    {
+      id: pos.id,
+      entry: pos.entry,
+      closePrice: Number(closePrice.toFixed(2)),
+      pips: Number(pips.toFixed(1)),
+      profitUsd: roundedUsd,
+      r: realizedR,
+      balance: state.balance,
+    }
+  );
 }
 
 function monitorPositionsIndividually(currentPrice) {
@@ -456,10 +563,20 @@ function monitorPositionsIndividually(currentPrice) {
         pos.slCurrent = Number(newSl.toFixed(2));
         pos.lockStatus = `LOCKED +${lockSecureR}R`;
         changed = true;
+        writeVpsLog("INFO", "PROFIT_LOCK", `ProfitLock aktif pada ${pos.id}`, {
+          side: pos.side,
+          newSl: pos.slCurrent,
+          lock: pos.lockStatus,
+        });
       } else if (pos.side === "SELL" && newSl < Number(pos.slCurrent)) {
         pos.slCurrent = Number(newSl.toFixed(2));
         pos.lockStatus = `LOCKED +${lockSecureR}R`;
         changed = true;
+        writeVpsLog("INFO", "PROFIT_LOCK", `ProfitLock aktif pada ${pos.id}`, {
+          side: pos.side,
+          newSl: pos.slCurrent,
+          lock: pos.lockStatus,
+        });
       }
     } else if (!pos.lockStatus) {
       pos.lockStatus = "ACTIVE";
@@ -476,7 +593,7 @@ function monitorPositionsIndividually(currentPrice) {
   }
 }
 
-function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customEntries = null) {
+function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customEntries = null, sourceMode = "AUTO") {
   if (side === "SKIP") {
     state.journal.unshift({
       id: `skip_${Date.now()}`,
@@ -495,11 +612,13 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
       time: getNowTimeWib(),
     });
     saveStateToDisk();
+    writeVpsLog("INFO", "SIGNAL_SKIP", "Sinyal SKIP dicatat ke jurnal", { tf: tfLabel, mode: sourceMode });
     return { ok: true, opened: 0 };
   }
 
   const guard = checkGuards();
   if (guard.blocked) {
+    writeVpsLog("WARN", "GUARD_BLOCK", `Entry ${side} ditahan oleh guard: ${guard.reason}`, { mode: sourceMode });
     return { ok: false, blocked: true, reason: guard.reason };
   }
 
@@ -559,55 +678,119 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
   };
 
   saveStateToDisk();
+  writeVpsLog("INFO", "OPEN_POS", `Membuka ${created.length} posisi ${side} (${sourceMode})`, {
+    entry: Number(entryPrice.toFixed(2)),
+    lot,
+    slPips,
+    tpPips,
+    score,
+    feed: liveFeedSource,
+  });
   return { ok: true, opened: created.length, positions: created };
+}
+
+function applyIncomingPrice(newPrice, sourceName = "LIVE_FEED") {
+  const numericPrice = Number(newPrice);
+  if (!Number.isFinite(numericPrice) || numericPrice <= 100) return;
+
+  const prevPrice = Number(state.livePrice || numericPrice);
+  const priceChanged = Math.abs(numericPrice - prevPrice) >= 0.01;
+  state.livePrice = Number(numericPrice.toFixed(2));
+  liveFeedSource = sourceName;
+  if (sourceName !== "SIMULATION") {
+    lastExternalLiveAt = Date.now();
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const currentMinuteSec = Math.floor(nowSec / 60) * 60;
+  const lastBar = state.bars[state.bars.length - 1];
+
+  if (!lastBar || lastBar.time < currentMinuteSec) {
+    state.bars.push({
+      time: currentMinuteSec,
+      open: prevPrice,
+      high: Number(Math.max(prevPrice, state.livePrice).toFixed(2)),
+      low: Number(Math.min(prevPrice, state.livePrice).toFixed(2)),
+      close: state.livePrice,
+    });
+    if (state.bars.length > 200) state.bars.shift();
+  } else {
+    lastBar.close = state.livePrice;
+    lastBar.high = Number(Math.max(lastBar.high, state.livePrice).toFixed(2));
+    lastBar.low = Number(Math.min(lastBar.low, state.livePrice).toFixed(2));
+  }
+
+  const evalM1 = evaluateM1ScalpSetup(state.bars, state.livePrice);
+  state.aiEvaluation = evalM1;
+
+  if (priceChanged && sourceName !== "SIMULATION") {
+    writeVpsLog("DEBUG", "LIVE_TICK", `Harga ${sourceName}: ${state.livePrice.toFixed(2)}`, {
+      side: evalM1.side,
+      score: evalM1.score,
+      decision: evalM1.decision,
+    });
+  }
+
+  if (
+    state.isAutoExec &&
+    !state.isPaused &&
+    state.openPositions.length === 0 &&
+    Date.now() - Number(state.lastAutoSignalAt || 0) >= 45000
+  ) {
+    const guard = checkGuards();
+    if (!guard.blocked && evalM1.decision === "VALID" && evalM1.score >= MIN_AI_SCORE) {
+      state.lastAutoSignalAt = Date.now();
+      openSignalPositions(evalM1.side, "M1", evalM1.score, null, "AUTO_M1");
+    }
+  }
+
+  monitorPositionsIndividually(state.livePrice);
+}
+
+async function fetchExternalLivePrice() {
+  if (!LIVE_PRICE_API_KEY || state.isPaused) return;
+  if (Date.now() - lastMt5HeartbeatAt < 10000) return;
+
+  try {
+    let endpoint = "";
+    if (LIVE_PRICE_PROVIDER === "finnhub") {
+      endpoint = `https://finnhub.io/api/v1/quote?symbol=OANDA:XAU_USD&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
+    } else {
+      endpoint = `https://api.twelvedata.com/price?symbol=XAU/USD&apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
+    }
+
+    const res = await fetch(endpoint);
+    if (!res.ok) {
+      writeVpsLog("WARN", "LIVE_FEED", `HTTP ${res.status} dari ${LIVE_PRICE_PROVIDER}`);
+      return;
+    }
+    const data = await res.json();
+    const rawPrice = LIVE_PRICE_PROVIDER === "finnhub" ? data?.c : data?.price;
+
+    if (rawPrice !== undefined && !Number.isNaN(Number(rawPrice))) {
+      applyIncomingPrice(Number(rawPrice), LIVE_PRICE_PROVIDER.toUpperCase());
+    } else {
+      writeVpsLog("WARN", "LIVE_FEED", "Respon harga eksternal tidak memuat angka valid", { data });
+    }
+  } catch (err) {
+    writeVpsLog("ERROR", "LIVE_FEED", "Gagal mengambil harga live eksternal", { error: err.message });
+  }
 }
 
 function advanceMarketTick() {
   if (state.isPaused) return;
 
   const mt5Recent = Date.now() - lastMt5HeartbeatAt < 12000;
-  if (!mt5Recent) {
+  const externalRecent = Date.now() - lastExternalLiveAt < 15000;
+
+  if (!mt5Recent && !externalRecent && !LIVE_PRICE_API_KEY) {
     const prevPrice = Number(state.livePrice || 3630.4);
     const wave = Math.sin(Date.now() / 4500) * 0.22 + (Math.random() - 0.48) * 0.35;
     const nextPrice = Number(Math.max(1500, prevPrice + wave).toFixed(2));
-    state.livePrice = nextPrice;
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    const currentMinuteSec = Math.floor(nowSec / 60) * 60;
-    const lastBar = state.bars[state.bars.length - 1];
-
-    if (!lastBar || lastBar.time < currentMinuteSec) {
-      state.bars.push({
-        time: currentMinuteSec,
-        open: prevPrice,
-        high: Number(Math.max(prevPrice, nextPrice).toFixed(2)),
-        low: Number(Math.min(prevPrice, nextPrice).toFixed(2)),
-        close: nextPrice,
-      });
-      if (state.bars.length > 200) state.bars.shift();
-    } else {
-      lastBar.close = nextPrice;
-      lastBar.high = Number(Math.max(lastBar.high, nextPrice).toFixed(2));
-      lastBar.low = Number(Math.min(lastBar.low, nextPrice).toFixed(2));
-    }
-
-    const evalM1 = evaluateM1ScalpSetup(state.bars, nextPrice);
-    state.aiEvaluation = evalM1;
-
-    if (
-      state.isAutoExec &&
-      state.openPositions.length === 0 &&
-      Date.now() - Number(state.lastAutoSignalAt || 0) >= 30000
-    ) {
-      const guard = checkGuards();
-      if (!guard.blocked && evalM1.score >= MIN_AI_SCORE) {
-        state.lastAutoSignalAt = Date.now();
-        openSignalPositions(evalM1.side, "M1", evalM1.score);
-      }
-    }
+    applyIncomingPrice(nextPrice, "SIMULATION");
+  } else {
+    monitorPositionsIndividually(Number(state.livePrice));
   }
-
-  monitorPositionsIndividually(Number(state.livePrice));
 }
 
 function sendJson(res, statusCode, payload) {
@@ -683,8 +866,10 @@ const server = http.createServer(async (req, res) => {
       const email = String(body.email || "").trim().toLowerCase();
       const password = String(body.password || "");
       if (email === TERMINAL_EMAIL && password === TERMINAL_PASSWORD) {
+        writeVpsLog("INFO", "AUTH", `Login berhasil: ${email}`);
         return sendJson(res, 200, { ok: true, user: email });
       }
+      writeVpsLog("WARN", "AUTH", `Percobaan login gagal: ${email || "(kosong)"}`);
       return sendJson(res, 401, { ok: false, message: "Email atau password salah" });
     }
 
@@ -692,10 +877,13 @@ const server = http.createServer(async (req, res) => {
       const tf = parsedUrl.searchParams.get("tf") || "1";
       const sess = getSessionStatusWib();
       const mt5Connected = Date.now() - lastMt5HeartbeatAt < 12000;
+      const isLiveFeedActive = mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 20000);
       return sendJson(res, 200, {
         ok: true,
         tf,
         mt5Connected,
+        liveFeedActive: isLiveFeedActive,
+        liveFeedSource,
         livePrice: state.livePrice,
         marketCondition: {
           bias: state.aiEvaluation?.side === "SELL" ? "M1 Bearish / Sell" : "M1 Bullish / Buy",
@@ -704,6 +892,20 @@ const server = http.createServer(async (req, res) => {
         },
         bars: state.bars,
         state,
+      });
+    }
+
+    if (req.method === "GET" && pathname === "/api/logs") {
+      const linesLimit = Math.min(200, Math.max(10, Number(parsedUrl.searchParams.get("lines") || 80)));
+      if (!fs.existsSync(LOG_FILE_PATH)) {
+        return sendJson(res, 200, { ok: true, lines: [], logFile: LOG_FILE_PATH });
+      }
+      const raw = fs.readFileSync(LOG_FILE_PATH, "utf8");
+      const allLines = raw.split(/\r?\n/).filter(Boolean);
+      return sendJson(res, 200, {
+        ok: true,
+        logFile: LOG_FILE_PATH,
+        lines: allLines.slice(-linesLimit),
       });
     }
 
@@ -725,6 +927,12 @@ const server = http.createServer(async (req, res) => {
         state.currentSpreadPips = Number(body.currentSpreadPips);
       }
       saveStateToDisk();
+      writeVpsLog("INFO", "SETTINGS", "Konfigurasi risk/sesi/spread diperbarui", {
+        tpUsd: state.riskConfig.quickCloseUsd,
+        slPips: state.riskConfig.slPipsDefault,
+        maxLossUsd: state.riskConfig.maxLossUsdPerPos,
+        entriesPerSignal: state.riskConfig.entriesPerSignal,
+      });
       return sendJson(res, 200, { ok: true, state });
     }
 
@@ -733,6 +941,10 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.isAutoExec === "boolean") state.isAutoExec = body.isAutoExec;
       if (typeof body.isPaused === "boolean") state.isPaused = body.isPaused;
       saveStateToDisk();
+      writeVpsLog("INFO", "MODE", "Mode eksekusi diubah", {
+        isAutoExec: state.isAutoExec,
+        isPaused: state.isPaused,
+      });
       return sendJson(res, 200, { ok: true, state });
     }
 
@@ -740,7 +952,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const action = String(body.action || "BUY").toUpperCase();
       const tfLabel = String(body.timeframe || "M1").toUpperCase();
-      const result = openSignalPositions(action, tfLabel);
+      const result = openSignalPositions(action, tfLabel, null, null, "MANUAL");
       if (!result.ok) {
         return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", state });
       }
@@ -778,6 +990,7 @@ const server = http.createServer(async (req, res) => {
       state.openPositions = [];
       state.balance = initBal;
       saveStateToDisk();
+      writeVpsLog("WARN", "JOURNAL_RESET", "Jurnal dan posisi aktif direset ke modal awal", { balance: initBal });
       return sendJson(res, 200, { ok: true, message: "Jurnal dan posisi berhasil direset", state });
     }
 
@@ -805,32 +1018,42 @@ const server = http.createServer(async (req, res) => {
 
       state.journal = replaceExisting ? normalized : [...normalized, ...state.journal];
       saveStateToDisk();
+      writeVpsLog("INFO", "IMPORT_BT", `Mengimpor ${normalized.length} data backtest`, { replaceExisting });
       return sendJson(res, 200, { ok: true, importedCount: normalized.length, state });
     }
 
     if (req.method === "POST" && (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick")) {
       const body = await readJsonBody(req);
       lastMt5HeartbeatAt = Date.now();
-      if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
-        state.livePrice = Number(body.price);
-        state.aiEvaluation = evaluateM1ScalpSetup(state.bars, state.livePrice);
-        monitorPositionsIndividually(state.livePrice);
-      }
       if (body.spreadPips !== undefined && !Number.isNaN(Number(body.spreadPips))) {
         state.currentSpreadPips = Number(body.spreadPips);
+      }
+      if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
+        applyIncomingPrice(Number(body.price), "MT5_BRIDGE");
       }
       return sendJson(res, 200, { ok: true, livePrice: state.livePrice, aiEvaluation: state.aiEvaluation });
     }
 
     return sendJson(res, 404, { ok: false, message: "Endpoint tidak ditemukan" });
   } catch (err) {
+    writeVpsLog("ERROR", "HTTP_SERVER", err.message || "Internal Server Error", { path: pathname });
     return sendJson(res, 500, { ok: false, message: err.message || "Internal Server Error" });
   }
 });
 
 loadStateFromDisk();
+writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
+  feedProvider: LIVE_PRICE_API_KEY ? LIVE_PRICE_PROVIDER : "SIMULATION",
+  minAiScore: MIN_AI_SCORE,
+  logFile: LOG_FILE_PATH,
+});
+
+if (LIVE_PRICE_API_KEY) {
+  fetchExternalLivePrice();
+  setInterval(fetchExternalLivePrice, LIVE_POLL_INTERVAL_MS);
+}
 setInterval(advanceMarketTick, 1500);
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`AI Trading Terminal server berjalan di port ${PORT}`);
+  writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT}`);
 });

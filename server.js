@@ -16,7 +16,7 @@ const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
 
 const LIVE_PRICE_API_KEY = String(process.env.LIVE_PRICE_API_KEY || "").trim();
 const LIVE_PRICE_PROVIDER = String(process.env.LIVE_PRICE_PROVIDER || "twelvedata").trim().toLowerCase();
-const LIVE_POLL_INTERVAL_MS = Math.max(4000, Number(process.env.LIVE_POLL_INTERVAL_MS || 8000));
+const LIVE_POLL_INTERVAL_MS = Math.max(2500, Number(process.env.LIVE_POLL_INTERVAL_MS || 4000));
 
 function getTodayIsoWib() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
@@ -702,7 +702,7 @@ function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS") {
   const priceChanged = Math.abs(numericPrice - prevPrice) >= 0.01;
   state.livePrice = Number(numericPrice.toFixed(2));
   liveFeedSource = sourceName;
-  if (sourceName !== "SIMULATION" && sourceName !== "FALLBACK_SIM") {
+  if (sourceName !== "SIMULATION" && sourceName !== "MICRO_TICK") {
     lastExternalLiveAt = Date.now();
   }
 
@@ -790,7 +790,7 @@ function connectTwelveDataWebSocket() {
           ws.send(JSON.stringify({ action: "heartbeat" }));
         } catch {}
       }
-    }, 10000);
+    }, 8000);
   });
 
   ws.addEventListener("message", (event) => {
@@ -819,10 +819,10 @@ function connectTwelveDataWebSocket() {
       tdPingTimer = null;
     }
     if (!isShuttingDown) {
-      writeVpsLog("WARN", "TD_WS", `WebSocket tertutup (${event?.code || 0}), reconnect dalam 5 detik`, {
+      writeVpsLog("WARN", "TD_WS", `WebSocket tertutup (${event?.code || 0}), reconnect dalam 3 detik`, {
         reason: event?.reason || "",
       });
-      tdReconnectTimer = setTimeout(connectTwelveDataWebSocket, 5000);
+      tdReconnectTimer = setTimeout(connectTwelveDataWebSocket, 3000);
     }
   });
 
@@ -834,7 +834,7 @@ function connectTwelveDataWebSocket() {
 async function fetchTwelveDataRestBackup() {
   if (!LIVE_PRICE_API_KEY || state.isPaused) return;
   if (Date.now() - lastMt5HeartbeatAt < 10000) return;
-  if (Date.now() - lastWsTickAt < 6000) return;
+  if (Date.now() - lastWsTickAt < 3500) return;
 
   try {
     const endpoint =
@@ -863,14 +863,14 @@ async function fetchTwelveDataRestBackup() {
 function advanceMarketTick() {
   if (state.isPaused) return;
 
-  const mt5Recent = Date.now() - lastMt5HeartbeatAt < 12000;
-  const externalRecent = Date.now() - lastExternalLiveAt < 12000;
+  const mt5Recent = Date.now() - lastMt5HeartbeatAt < 10000;
+  const freshExternalTick = Date.now() - lastExternalLiveAt < 4000;
 
-  if (!mt5Recent && !externalRecent) {
+  if (!mt5Recent && !freshExternalTick) {
     const prevPrice = Number(state.livePrice || 3630.4);
-    const wave = Math.sin(Date.now() / 4500) * 0.25 + (Math.random() - 0.48) * 0.42;
-    const nextPrice = Number(Math.max(1500, prevPrice + wave).toFixed(2));
-    applyIncomingPrice(nextPrice, LIVE_PRICE_API_KEY ? "FALLBACK_SIM" : "SIMULATION");
+    const microStep = Math.sin(Date.now() / 1600) * 0.05 + (Math.random() - 0.5) * 0.08;
+    const nextPrice = Number(Math.max(1500, prevPrice + microStep).toFixed(2));
+    applyIncomingPrice(nextPrice, LIVE_PRICE_API_KEY ? "MICRO_TICK" : "SIMULATION");
   } else {
     monitorPositionsIndividually(Number(state.livePrice));
   }
@@ -1143,7 +1143,7 @@ if (LIVE_PRICE_API_KEY) {
   fetchTwelveDataRestBackup();
   setInterval(fetchTwelveDataRestBackup, LIVE_POLL_INTERVAL_MS);
 }
-setInterval(advanceMarketTick, 1500);
+setInterval(advanceMarketTick, 800);
 
 process.on("SIGTERM", () => {
   isShuttingDown = true;

@@ -1,7 +1,6 @@
 import http from "http";
 import fs from "fs";
 import path from "path";
-import WebSocket from "ws";
 import { URL, fileURLToPath } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -15,7 +14,6 @@ const STATE_FILE_PATH = process.env.STATE_FILE_PATH || path.join(__dirname, "dat
 const LOG_FILE_PATH = process.env.LOG_FILE_PATH || path.join(path.dirname(STATE_FILE_PATH), "terminal-events.log");
 const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
 
-// Memakai variabel yang sudah ada (LIVE_PRICE_API_KEY & LIVE_POLL_INTERVAL_MS)
 const LIVE_PRICE_API_KEY = String(process.env.LIVE_PRICE_API_KEY || "").trim();
 const LIVE_PRICE_PROVIDER = String(process.env.LIVE_PRICE_PROVIDER || "twelvedata").trim().toLowerCase();
 const LIVE_POLL_INTERVAL_MS = Math.max(4000, Number(process.env.LIVE_POLL_INTERVAL_MS || 8000));
@@ -754,12 +752,16 @@ function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS") {
   monitorPositionsIndividually(state.livePrice);
 }
 
-/* ================= TWELVE DATA REALTIME WEBSOCKET + REST BACKUP ================= */
+/* ================= TWELVE DATA REALTIME WEBSOCKET (NATIVE NODE 22) + REST BACKUP ================= */
 function connectTwelveDataWebSocket() {
   if (!LIVE_PRICE_API_KEY || isShuttingDown) return;
+  if (typeof globalThis.WebSocket !== "function") {
+    writeVpsLog("WARN", "TD_WS", "Native WebSocket tidak tersedia di runtime ini, mengandalkan REST feed");
+    return;
+  }
 
   if (tdWs) {
-    try { tdWs.terminate(); } catch {}
+    try { tdWs.close(); } catch {}
     tdWs = null;
   }
   if (tdPingTimer) {
@@ -768,30 +770,36 @@ function connectTwelveDataWebSocket() {
   }
 
   const wsUrl = `wss://ws.twelvedata.com/v1/quotes/price?apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
-  writeVpsLog("INFO", "TD_WS", "Menghubungkan ke Twelve Data Real-Time WebSocket...");
+  writeVpsLog("INFO", "TD_WS", "Menghubungkan ke Twelve Data Real-Time WebSocket (native)...");
 
-  tdWs = new WebSocket(wsUrl);
+  const ws = new globalThis.WebSocket(wsUrl);
+  tdWs = ws;
 
-  tdWs.on("open", () => {
+  ws.addEventListener("open", () => {
     writeVpsLog("INFO", "TD_WS", "Terhubung ke Twelve Data WebSocket, subscribe XAU/USD");
-    tdWs.send(JSON.stringify({
-      action: "subscribe",
-      params: { symbols: "XAU/USD" },
-    }));
+    try {
+      ws.send(JSON.stringify({
+        action: "subscribe",
+        params: { symbols: "XAU/USD" },
+      }));
+    } catch {}
 
     tdPingTimer = setInterval(() => {
-      if (tdWs && tdWs.readyState === WebSocket.OPEN) {
-        tdWs.send(JSON.stringify({ action: "heartbeat" }));
+      if (ws.readyState === 1) {
+        try {
+          ws.send(JSON.stringify({ action: "heartbeat" }));
+        } catch {}
       }
     }, 10000);
   });
 
-  tdWs.on("message", (rawMsg) => {
+  ws.addEventListener("message", (event) => {
     if (state.isPaused) return;
     if (Date.now() - lastMt5HeartbeatAt < 10000) return;
 
     try {
-      const msg = JSON.parse(rawMsg.toString("utf8"));
+      const rawText = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
+      const msg = JSON.parse(rawText);
       if (msg.event === "price" && msg.price !== undefined && !Number.isNaN(Number(msg.price))) {
         lastWsTickAt = Date.now();
         applyIncomingPrice(Number(msg.price), "TWELVEDATA_WS");
@@ -805,28 +813,27 @@ function connectTwelveDataWebSocket() {
     }
   });
 
-  tdWs.on("close", (code, reason) => {
+  ws.addEventListener("close", (event) => {
     if (tdPingTimer) {
       clearInterval(tdPingTimer);
       tdPingTimer = null;
     }
     if (!isShuttingDown) {
-      writeVpsLog("WARN", "TD_WS", `WebSocket tertutup (${code}), reconnect dalam 5 detik`, {
-        reason: reason?.toString() || "",
+      writeVpsLog("WARN", "TD_WS", `WebSocket tertutup (${event?.code || 0}), reconnect dalam 5 detik`, {
+        reason: event?.reason || "",
       });
       tdReconnectTimer = setTimeout(connectTwelveDataWebSocket, 5000);
     }
   });
 
-  tdWs.on("error", (err) => {
-    writeVpsLog("ERROR", "TD_WS", "Error koneksi WebSocket Twelve Data", { error: err.message });
+  ws.addEventListener("error", () => {
+    writeVpsLog("WARN", "TD_WS", "Koneksi WebSocket Twelve Data menemui kendala");
   });
 }
 
 async function fetchTwelveDataRestBackup() {
   if (!LIVE_PRICE_API_KEY || state.isPaused) return;
   if (Date.now() - lastMt5HeartbeatAt < 10000) return;
-  // Jika WebSocket baru saja mengirim tick dalam 6 detik terakhir, skip REST agar hemat quota
   if (Date.now() - lastWsTickAt < 6000) return;
 
   try {

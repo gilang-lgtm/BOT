@@ -909,7 +909,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    if (req.method === "POST" && pathname === "/api/settings") {
+   if (req.method === "POST" && pathname === "/api/settings") {
       const body = await readJsonBody(req);
       if (body.riskConfig) {
         state.riskConfig = { ...state.riskConfig, ...body.riskConfig };
@@ -921,21 +921,27 @@ const server = http.createServer(async (req, res) => {
         state.newsConfig = { ...state.newsConfig, ...body.newsConfig };
       }
       if (body.initialBalance !== undefined && !Number.isNaN(Number(body.initialBalance))) {
-        state.initialBalance = Number(body.initialBalance);
+        const nextInit = Math.max(1, Number(body.initialBalance));
+        state.initialBalance = nextInit;
+        const totalClosedUsd = (state.journal || [])
+          .filter((j) => j.side !== "SKIP")
+          .reduce((acc, j) => acc + Number(j.profitUsd || 0), 0);
+        if (body.rebaseBalanceToInitial || Math.abs(state.balance - nextInit) > nextInit * 20) {
+          state.balance = Number((nextInit + totalClosedUsd).toFixed(2));
+        }
       }
       if (body.currentSpreadPips !== undefined && !Number.isNaN(Number(body.currentSpreadPips))) {
         state.currentSpreadPips = Number(body.currentSpreadPips);
       }
       saveStateToDisk();
-      writeVpsLog("INFO", "SETTINGS", "Konfigurasi risk/sesi/spread diperbarui", {
+      writeVpsLog("INFO", "SETTINGS", "Konfigurasi risk/modal/sesi/spread diperbarui", {
+        initialBalance: state.initialBalance,
+        balance: state.balance,
         tpUsd: state.riskConfig.quickCloseUsd,
         slPips: state.riskConfig.slPipsDefault,
-        maxLossUsd: state.riskConfig.maxLossUsdPerPos,
-        entriesPerSignal: state.riskConfig.entriesPerSignal,
       });
       return sendJson(res, 200, { ok: true, state });
     }
-
     if (req.method === "POST" && pathname === "/api/mode") {
       const body = await readJsonBody(req);
       if (typeof body.isAutoExec === "boolean") state.isAutoExec = body.isAutoExec;

@@ -1,6 +1,7 @@
 import http from "http";
 import fs from "fs";
 import path from "path";
+import WebSocket from "ws";
 import { URL, fileURLToPath } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -14,10 +15,10 @@ const STATE_FILE_PATH = process.env.STATE_FILE_PATH || path.join(__dirname, "dat
 const LOG_FILE_PATH = process.env.LOG_FILE_PATH || path.join(path.dirname(STATE_FILE_PATH), "terminal-events.log");
 const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
 
-// Konfigurasi feed harga live
+// Memakai variabel yang sudah ada (LIVE_PRICE_API_KEY & LIVE_POLL_INTERVAL_MS)
 const LIVE_PRICE_API_KEY = String(process.env.LIVE_PRICE_API_KEY || "").trim();
 const LIVE_PRICE_PROVIDER = String(process.env.LIVE_PRICE_PROVIDER || "twelvedata").trim().toLowerCase();
-const LIVE_POLL_INTERVAL_MS = Math.max(3000, Number(process.env.LIVE_POLL_INTERVAL_MS || 5000));
+const LIVE_POLL_INTERVAL_MS = Math.max(4000, Number(process.env.LIVE_POLL_INTERVAL_MS || 8000));
 
 function getTodayIsoWib() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
@@ -40,7 +41,6 @@ function getTimestampWibFull() {
   });
 }
 
-// Pencatat log ke console VPS & file log persisten
 function writeVpsLog(level, category, message, meta = null) {
   const ts = getTimestampWibFull();
   const metaStr = meta && typeof meta === "object" ? ` ${JSON.stringify(meta)}` : "";
@@ -73,11 +73,12 @@ function writeVpsLog(level, category, message, meta = null) {
 
 function createInitialBars(basePrice = 3630.0, count = 80) {
   const nowSec = Math.floor(Date.now() / 1000);
+  const currentMinuteSec = Math.floor(nowSec / 60) * 60;
   const bars = [];
   let price = basePrice;
 
   for (let i = count - 1; i >= 0; i--) {
-    const time = nowSec - i * 60;
+    const time = currentMinuteSec - i * 60;
     const drift = (Math.sin(i * 0.35) * 1.1) + ((Math.cos(i * 0.17) - 0.35) * 0.6);
     const open = Number(price.toFixed(2));
     const close = Number((open + drift).toFixed(2));
@@ -89,11 +90,20 @@ function createInitialBars(basePrice = 3630.0, count = 80) {
   return bars;
 }
 
+function ensureBarsCurrentTime(bars, fallbackPrice) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const lastBar = Array.isArray(bars) && bars.length > 0 ? bars[bars.length - 1] : null;
+  if (!lastBar || Math.abs(nowSec - Number(lastBar.time || 0)) > 900) {
+    return createInitialBars(Number(fallbackPrice || 3630.4), 80);
+  }
+  return bars;
+}
+
 const DEFAULT_STATE = {
   isAutoExec: true,
   isPaused: false,
-  initialBalance: 10000,
-  balance: 10000,
+  initialBalance: 100,
+  balance: 100,
   currentSpreadPips: 1.8,
   livePrice: 3630.4,
   riskConfig: {
@@ -142,11 +152,11 @@ const DEFAULT_STATE = {
     side: "BUY",
     price: 3630.4,
     trend: "M1 Bullish",
-    sweep: "Candle Filter",
+    sweep: "Candle Verified",
     reasons: [
       "+ Analisa detail badan candle, wick penolakan, & swing high/low M1",
       `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
-      "+ Log VPS & proteksi risiko aktif",
+      "+ Twelve Data Real-Time Feed & Log VPS aktif",
     ],
   },
   bars: createInitialBars(3630.4, 80),
@@ -158,7 +168,13 @@ const DEFAULT_STATE = {
 let state = JSON.parse(JSON.stringify(DEFAULT_STATE));
 let lastMt5HeartbeatAt = 0;
 let lastExternalLiveAt = 0;
+let lastWsTickAt = 0;
 let liveFeedSource = "SIMULATION";
+
+let tdWs = null;
+let tdPingTimer = null;
+let tdReconnectTimer = null;
+let isShuttingDown = false;
 
 function saveStateToDisk() {
   try {
@@ -199,9 +215,7 @@ function loadStateFromDisk() {
           ...(parsed.aiEvaluation || {}),
         },
       };
-      if (!Array.isArray(state.bars) || state.bars.length === 0) {
-        state.bars = createInitialBars(Number(state.livePrice || 3630.4), 80);
-      }
+      state.bars = ensureBarsCurrentTime(state.bars, state.livePrice);
       if (!Array.isArray(state.openPositions)) state.openPositions = [];
       if (!Array.isArray(state.journal)) state.journal = [];
       writeVpsLog("INFO", "STATE_DISK", "State berhasil dimuat dari disk", {
@@ -229,7 +243,6 @@ function calcEma(values, period) {
   return ema;
 }
 
-// Evaluasi M1 yang lebih teliti membaca kualitas candle (body, wick, swing high/low, & posisi terhadap EMA)
 function evaluateM1ScalpSetup(bars, currentPrice) {
   const safeBars = Array.isArray(bars) ? bars : [];
   const price = Number(currentPrice);
@@ -258,7 +271,6 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
     ? Math.min(...recentClosedBars.map((b) => Number(b.low)))
     : Number(lastClosed.low);
 
-  // Metrik detail candle terakhir yang sudah close
   const cOpen = Number(lastClosed.open);
   const cClose = Number(lastClosed.close);
   const cHigh = Number(lastClosed.high);
@@ -271,7 +283,6 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
   const isBullCandle = cClose > cOpen;
   const isBearCandle = cClose < cOpen;
 
-  // Arah candle yang sedang berjalan
   const liveMove = price - Number(liveBar.open);
   const prevMove = Number(prevClosed.close) - Number(prevClosed.open);
 
@@ -279,7 +290,6 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
   let bearScore = 15;
   const reasons = [];
 
-  // 1. Kualitas badan & arah candle M1 yang baru selesai (close)
   if (isBullCandle && bodyRatio >= 0.55 && bodySize >= 0.15) {
     bullScore += 22;
     reasons.push(`+ Candle M1 close bullish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
@@ -290,7 +300,6 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
     reasons.push("- Candle M1 terakhir doji / body kecil (kurang dorongan)");
   }
 
-  // 2. Penolakan ekor candle (wick rejection) di area ekstrem
   if (lowerWick > bodySize * 1.3 && lowerWick >= 0.25 && price >= cClose - 0.12) {
     bullScore += 18;
     reasons.push(`+ Rejection bawah kuat (${lowerWick.toFixed(2)} pts) menahan penurunan`);
@@ -300,7 +309,6 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
     reasons.push(`+ Rejection atas kuat (${upperWick.toFixed(2)} pts) menahan kenaikan`);
   }
 
-  // 3. Struktur tren EMA 9 & EMA 21 + posisi harga terkini
   if (ema9 > ema21 + 0.06 && price >= ema9 - 0.15) {
     bullScore += 20;
     reasons.push(`+ Tren naik M1 rapi (EMA9 ${ema9.toFixed(2)} > EMA21 ${ema21.toFixed(2)})`);
@@ -311,7 +319,6 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
     reasons.push("- Harga jauh dari EMA9 atau EMA9/EMA21 saling silang");
   }
 
-  // 4. Filter anti-ujung swing (hindari SELL tepat di dasar swing / BUY tepat di puncak swing)
   const nearSwingLow = price <= swingLow + 0.15;
   const nearSwingHigh = price >= swingHigh - 0.15;
 
@@ -329,7 +336,6 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
     bullScore += 12;
   }
 
-  // 5. Hindari arah berlawanan saat harga bergerak jelas beruntun
   if (isBearCandle && prevMove < -0.1 && liveMove < -0.05) {
     bullScore = Math.max(10, bullScore - 20);
     reasons.push("- Tekanan turun beruntun aktif, BUY ditahan agar tidak melawan arus");
@@ -373,7 +379,7 @@ function getDailyStats() {
   const todayClosed = state.journal.filter((j) => j.date === today && j.side !== "SKIP" && Number(j.r || 0) !== 0);
   const dailyR = todayClosed.reduce((acc, t) => acc + Number(t.r || 0), 0);
   const dailyUsd = todayClosed.reduce((acc, t) => acc + Number(t.profitUsd || 0), 0);
-  const base = Number(state.initialBalance || state.balance || 10000);
+  const base = Number(state.initialBalance || state.balance || 100);
   const dailyPct = base > 0 ? (dailyUsd / base) * 100 : 0;
 
   let consecLosses = 0;
@@ -447,7 +453,7 @@ function computeLot(slPips) {
   if (cfg.lotMode === "fixed_lot") {
     return Number(Math.max(0.01, Number(cfg.fixedLot || 0.01)).toFixed(2));
   }
-  const riskMoney = Number(state.balance || 10000) * (Number(cfg.riskPercent || 1.0) / 100);
+  const riskMoney = Number(state.balance || 100) * (Number(cfg.riskPercent || 1.0) / 100);
   const slUsdPerLot = Math.max(0.1, Number(slPips || 10) * 0.1 * 100);
   let lot = riskMoney / slUsdPerLot;
   lot = Math.min(lot, Number(cfg.maxLot || 0.5));
@@ -689,15 +695,16 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
   return { ok: true, opened: created.length, positions: created };
 }
 
-function applyIncomingPrice(newPrice, sourceName = "LIVE_FEED") {
+function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS") {
   const numericPrice = Number(newPrice);
   if (!Number.isFinite(numericPrice) || numericPrice <= 100) return;
 
+  state.bars = ensureBarsCurrentTime(state.bars, numericPrice);
   const prevPrice = Number(state.livePrice || numericPrice);
   const priceChanged = Math.abs(numericPrice - prevPrice) >= 0.01;
   state.livePrice = Number(numericPrice.toFixed(2));
   liveFeedSource = sourceName;
-  if (sourceName !== "SIMULATION") {
+  if (sourceName !== "SIMULATION" && sourceName !== "FALLBACK_SIM") {
     lastExternalLiveAt = Date.now();
   }
 
@@ -723,8 +730,8 @@ function applyIncomingPrice(newPrice, sourceName = "LIVE_FEED") {
   const evalM1 = evaluateM1ScalpSetup(state.bars, state.livePrice);
   state.aiEvaluation = evalM1;
 
-  if (priceChanged && sourceName !== "SIMULATION") {
-    writeVpsLog("DEBUG", "LIVE_TICK", `Harga ${sourceName}: ${state.livePrice.toFixed(2)}`, {
+  if (priceChanged && sourceName.startsWith("TWELVEDATA")) {
+    writeVpsLog("DEBUG", "TD_TICK", `Harga ${sourceName}: ${state.livePrice.toFixed(2)}`, {
       side: evalM1.side,
       score: evalM1.score,
       decision: evalM1.decision,
@@ -747,33 +754,102 @@ function applyIncomingPrice(newPrice, sourceName = "LIVE_FEED") {
   monitorPositionsIndividually(state.livePrice);
 }
 
-async function fetchExternalLivePrice() {
+/* ================= TWELVE DATA REALTIME WEBSOCKET + REST BACKUP ================= */
+function connectTwelveDataWebSocket() {
+  if (!LIVE_PRICE_API_KEY || isShuttingDown) return;
+
+  if (tdWs) {
+    try { tdWs.terminate(); } catch {}
+    tdWs = null;
+  }
+  if (tdPingTimer) {
+    clearInterval(tdPingTimer);
+    tdPingTimer = null;
+  }
+
+  const wsUrl = `wss://ws.twelvedata.com/v1/quotes/price?apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
+  writeVpsLog("INFO", "TD_WS", "Menghubungkan ke Twelve Data Real-Time WebSocket...");
+
+  tdWs = new WebSocket(wsUrl);
+
+  tdWs.on("open", () => {
+    writeVpsLog("INFO", "TD_WS", "Terhubung ke Twelve Data WebSocket, subscribe XAU/USD");
+    tdWs.send(JSON.stringify({
+      action: "subscribe",
+      params: { symbols: "XAU/USD" },
+    }));
+
+    tdPingTimer = setInterval(() => {
+      if (tdWs && tdWs.readyState === WebSocket.OPEN) {
+        tdWs.send(JSON.stringify({ action: "heartbeat" }));
+      }
+    }, 10000);
+  });
+
+  tdWs.on("message", (rawMsg) => {
+    if (state.isPaused) return;
+    if (Date.now() - lastMt5HeartbeatAt < 10000) return;
+
+    try {
+      const msg = JSON.parse(rawMsg.toString("utf8"));
+      if (msg.event === "price" && msg.price !== undefined && !Number.isNaN(Number(msg.price))) {
+        lastWsTickAt = Date.now();
+        applyIncomingPrice(Number(msg.price), "TWELVEDATA_WS");
+      } else if (msg.event === "subscribe-status") {
+        writeVpsLog("INFO", "TD_WS", "Status subscribe Twelve Data", { status: msg.status, success: msg.success });
+      } else if (msg.status === "error") {
+        writeVpsLog("WARN", "TD_WS", "Pesan error dari Twelve Data WS", { message: msg.message, code: msg.code });
+      }
+    } catch (err) {
+      writeVpsLog("ERROR", "TD_WS", "Gagal parse pesan WebSocket Twelve Data", { error: err.message });
+    }
+  });
+
+  tdWs.on("close", (code, reason) => {
+    if (tdPingTimer) {
+      clearInterval(tdPingTimer);
+      tdPingTimer = null;
+    }
+    if (!isShuttingDown) {
+      writeVpsLog("WARN", "TD_WS", `WebSocket tertutup (${code}), reconnect dalam 5 detik`, {
+        reason: reason?.toString() || "",
+      });
+      tdReconnectTimer = setTimeout(connectTwelveDataWebSocket, 5000);
+    }
+  });
+
+  tdWs.on("error", (err) => {
+    writeVpsLog("ERROR", "TD_WS", "Error koneksi WebSocket Twelve Data", { error: err.message });
+  });
+}
+
+async function fetchTwelveDataRestBackup() {
   if (!LIVE_PRICE_API_KEY || state.isPaused) return;
   if (Date.now() - lastMt5HeartbeatAt < 10000) return;
+  // Jika WebSocket baru saja mengirim tick dalam 6 detik terakhir, skip REST agar hemat quota
+  if (Date.now() - lastWsTickAt < 6000) return;
 
   try {
-    let endpoint = "";
-    if (LIVE_PRICE_PROVIDER === "finnhub") {
-      endpoint = `https://finnhub.io/api/v1/quote?symbol=OANDA:XAU_USD&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
-    } else {
-      endpoint = `https://api.twelvedata.com/price?symbol=XAU/USD&apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
-    }
+    const endpoint =
+      LIVE_PRICE_PROVIDER === "finnhub"
+        ? `https://finnhub.io/api/v1/quote?symbol=OANDA:XAU_USD&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`
+        : `https://api.twelvedata.com/price?symbol=XAU/USD&apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
 
     const res = await fetch(endpoint);
     if (!res.ok) {
-      writeVpsLog("WARN", "LIVE_FEED", `HTTP ${res.status} dari ${LIVE_PRICE_PROVIDER}`);
+      writeVpsLog("WARN", "TD_REST", `HTTP ${res.status} dari REST price feed`);
       return;
     }
     const data = await res.json();
     const rawPrice = LIVE_PRICE_PROVIDER === "finnhub" ? data?.c : data?.price;
 
     if (rawPrice !== undefined && !Number.isNaN(Number(rawPrice))) {
-      applyIncomingPrice(Number(rawPrice), LIVE_PRICE_PROVIDER.toUpperCase());
-    } else {
-      writeVpsLog("WARN", "LIVE_FEED", "Respon harga eksternal tidak memuat angka valid", { data });
+      applyIncomingPrice(Number(rawPrice), "TWELVEDATA_REST");
+    } else if (data?.message) {
+      writeVpsLog("WARN", "TD_REST", "Respon REST feed", { message: data.message, code: data.code });
     }
   } catch (err) {
-    writeVpsLog("ERROR", "LIVE_FEED", "Gagal mengambil harga live eksternal", { error: err.message });
+    writeVpsLog("ERROR", "TD_REST", "Gagal mengambil harga REST Twelve Data", { error: err.message });
   }
 }
 
@@ -781,13 +857,13 @@ function advanceMarketTick() {
   if (state.isPaused) return;
 
   const mt5Recent = Date.now() - lastMt5HeartbeatAt < 12000;
-  const externalRecent = Date.now() - lastExternalLiveAt < 15000;
+  const externalRecent = Date.now() - lastExternalLiveAt < 12000;
 
-  if (!mt5Recent && !externalRecent && !LIVE_PRICE_API_KEY) {
+  if (!mt5Recent && !externalRecent) {
     const prevPrice = Number(state.livePrice || 3630.4);
-    const wave = Math.sin(Date.now() / 4500) * 0.22 + (Math.random() - 0.48) * 0.35;
+    const wave = Math.sin(Date.now() / 4500) * 0.25 + (Math.random() - 0.48) * 0.42;
     const nextPrice = Number(Math.max(1500, prevPrice + wave).toFixed(2));
-    applyIncomingPrice(nextPrice, "SIMULATION");
+    applyIncomingPrice(nextPrice, LIVE_PRICE_API_KEY ? "FALLBACK_SIM" : "SIMULATION");
   } else {
     monitorPositionsIndividually(Number(state.livePrice));
   }
@@ -877,7 +953,7 @@ const server = http.createServer(async (req, res) => {
       const tf = parsedUrl.searchParams.get("tf") || "1";
       const sess = getSessionStatusWib();
       const mt5Connected = Date.now() - lastMt5HeartbeatAt < 12000;
-      const isLiveFeedActive = mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 20000);
+      const isLiveFeedActive = mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 15000);
       return sendJson(res, 200, {
         ok: true,
         tf,
@@ -909,7 +985,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-   if (req.method === "POST" && pathname === "/api/settings") {
+    if (req.method === "POST" && pathname === "/api/settings") {
       const body = await readJsonBody(req);
       if (body.riskConfig) {
         state.riskConfig = { ...state.riskConfig, ...body.riskConfig };
@@ -942,6 +1018,7 @@ const server = http.createServer(async (req, res) => {
       });
       return sendJson(res, 200, { ok: true, state });
     }
+
     if (req.method === "POST" && pathname === "/api/mode") {
       const body = await readJsonBody(req);
       if (typeof body.isAutoExec === "boolean") state.isAutoExec = body.isAutoExec;
@@ -1049,16 +1126,26 @@ const server = http.createServer(async (req, res) => {
 
 loadStateFromDisk();
 writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
-  feedProvider: LIVE_PRICE_API_KEY ? LIVE_PRICE_PROVIDER : "SIMULATION",
+  feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
   minAiScore: MIN_AI_SCORE,
   logFile: LOG_FILE_PATH,
 });
 
 if (LIVE_PRICE_API_KEY) {
-  fetchExternalLivePrice();
-  setInterval(fetchExternalLivePrice, LIVE_POLL_INTERVAL_MS);
+  connectTwelveDataWebSocket();
+  fetchTwelveDataRestBackup();
+  setInterval(fetchTwelveDataRestBackup, LIVE_POLL_INTERVAL_MS);
 }
 setInterval(advanceMarketTick, 1500);
+
+process.on("SIGTERM", () => {
+  isShuttingDown = true;
+  if (tdPingTimer) clearInterval(tdPingTimer);
+  if (tdReconnectTimer) clearTimeout(tdReconnectTimer);
+  if (tdWs) {
+    try { tdWs.close(); } catch {}
+  }
+});
 
 server.listen(PORT, "0.0.0.0", () => {
   writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT}`);

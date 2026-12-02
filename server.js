@@ -54,7 +54,8 @@ const DEFAULT_STATE = {
     quickCloseEnabled: true,
     quickClosePips: 5.0,
     quickCloseUsd: 0.5,
-    slPipsDefault: 12.0,
+    slPipsDefault: 6.0,
+    maxLossUsdPerPos: 0.6,
     rrTarget: 1.5,
     slBufferAtr: 0.15,
     ddGuardEnabled: true,
@@ -92,7 +93,7 @@ const DEFAULT_STATE = {
     trend: "Valid",
     sweep: "Confirmed",
     reasons: [
-      "+ Target profit per posisi tunggal dapat diatur langsung di Risk & ProfitLock",
+      "+ Target profit & SL per posisi tunggal dapat diatur langsung di web",
       `+ Minimum skor AI aktif: ${MIN_AI_SCORE}/100`,
       "+ Proteksi Daily Drawdown & Spread Guard aktif",
     ],
@@ -165,7 +166,7 @@ function calcFloatingMetrics(pos, currentPrice) {
   const diffPoints = pos.side === "BUY" ? currentPrice - entry : entry - currentPrice;
   const pips = diffPoints * 10;
   const floatingUsd = diffPoints * 100 * lot;
-  const slPips = Math.max(1, Number(pos.slPips || state.riskConfig.slPipsDefault || 12));
+  const slPips = Math.max(0.5, Number(pos.slPips || state.riskConfig.slPipsDefault || 6));
   const slUsd = Math.max(0.01, slPips * 0.1 * 100 * lot);
   const floatingR = floatingUsd / slUsd;
   return { pips, floatingUsd, floatingR, slUsd };
@@ -251,7 +252,7 @@ function computeLot(slPips) {
     return Number(Math.max(0.01, Number(cfg.fixedLot || 0.01)).toFixed(2));
   }
   const riskMoney = Number(state.balance || 10000) * (Number(cfg.riskPercent || 1.0) / 100);
-  const slUsdPerLot = Math.max(0.1, Number(slPips || 12) * 0.1 * 100);
+  const slUsdPerLot = Math.max(0.1, Number(slPips || 6) * 0.1 * 100);
   let lot = riskMoney / slUsdPerLot;
   lot = Math.min(lot, Number(cfg.maxLot || 0.5));
   return Number(Math.max(0.01, lot).toFixed(2));
@@ -259,7 +260,7 @@ function computeLot(slPips) {
 
 function closeSinglePositionToJournal(pos, closePrice, pips, realizedUsd, reasonLabel) {
   const lot = Number(pos.lot || 0.01);
-  const slPips = Math.max(1, Number(pos.slPips || state.riskConfig.slPipsDefault || 12));
+  const slPips = Math.max(0.5, Number(pos.slPips || state.riskConfig.slPipsDefault || 6));
   const slUsd = Math.max(0.01, slPips * 0.1 * 100 * lot);
   const roundedUsd = Number(realizedUsd.toFixed(2));
   const realizedR = Number((roundedUsd / slUsd).toFixed(2));
@@ -287,13 +288,13 @@ function closeSinglePositionToJournal(pos, closePrice, pips, realizedUsd, reason
   });
 }
 
-// Mengecek tiap posisi satu per satu sesuai target profit per posisi yang diatur di web
 function monitorPositionsIndividually(currentPrice) {
   const cfg = state.riskConfig || {};
   const quickCloseEnabled = cfg.quickCloseEnabled !== false;
   const targetUsdPerSinglePos = Number(cfg.quickCloseUsd ?? 0.5);
   const minQuickPips = Number(cfg.quickClosePips ?? 5.0);
-  const slPipsDefault = Number(cfg.slPipsDefault || 12.0);
+  const slPipsDefault = Math.max(0.5, Number(cfg.slPipsDefault ?? 6.0));
+  const maxLossUsdPerPos = Number(cfg.maxLossUsdPerPos ?? 0);
   const lockEnabled = Boolean(cfg.profitLockEnabled);
   const lockTriggerR = Number(cfg.lockTriggerR ?? 0.6);
   const lockSecureR = Number(cfg.lockSecureR ?? 0.3);
@@ -304,11 +305,19 @@ function monitorPositionsIndividually(currentPrice) {
   for (const pos of state.openPositions) {
     const { pips, floatingUsd, floatingR } = calcFloatingMetrics(pos, currentPrice);
     const entry = Number(pos.entry);
-    const slPips = Math.max(1, Number(pos.slPips || slPipsDefault));
+    const slPips = Math.max(0.5, Number(pos.slPips || slPipsDefault));
     const slPoints = slPips / 10;
     const hardSlPrice = pos.side === "BUY" ? entry - slPoints : entry + slPoints;
     const tpPrice = Number(pos.tp || (pos.side === "BUY" ? entry + (Number(pos.tpPips || 18) / 10) : entry - (Number(pos.tpPips || 18) / 10)));
 
+    // 1. Cek batas rugi USD per posisi (jika diaktifkan > 0)
+    if (maxLossUsdPerPos > 0 && floatingUsd <= -Math.abs(maxLossUsdPerPos)) {
+      closeSinglePositionToJournal(pos, currentPrice, Number(pips.toFixed(1)), Number(floatingUsd.toFixed(2)), "MAX_LOSS_PER_POS");
+      changed = true;
+      continue;
+    }
+
+    // 2. Cek Hard Stop Loss per posisi
     const hitSl = pos.side === "BUY" ? currentPrice <= hardSlPrice : currentPrice >= hardSlPrice;
     if (hitSl) {
       const lossUsd = -Math.abs(slPips * 0.1 * 100 * Number(pos.lot || 0.01));
@@ -317,6 +326,7 @@ function monitorPositionsIndividually(currentPrice) {
       continue;
     }
 
+    // 3. Cek Take Profit per posisi tunggal
     const hitSinglePosTp =
       quickCloseEnabled &&
       targetUsdPerSinglePos > 0 &&
@@ -324,20 +334,20 @@ function monitorPositionsIndividually(currentPrice) {
       pips >= minQuickPips;
 
     if (hitSinglePosTp) {
-      const realizedUsd = Number(floatingUsd.toFixed(2));
-      closeSinglePositionToJournal(pos, currentPrice, Number(pips.toFixed(1)), realizedUsd, "TP_PER_POS");
+      closeSinglePositionToJournal(pos, currentPrice, Number(pips.toFixed(1)), Number(floatingUsd.toFixed(2)), "TP_PER_POS");
       changed = true;
       continue;
     }
 
+    // 4. Cek TP harga penuh per posisi
     const hitFullTp = pos.side === "BUY" ? currentPrice >= tpPrice : currentPrice <= tpPrice;
     if (hitFullTp) {
-      const tpUsd = Number(floatingUsd.toFixed(2));
-      closeSinglePositionToJournal(pos, tpPrice, Number(pips.toFixed(1)), tpUsd, "TP_TARGET");
+      closeSinglePositionToJournal(pos, tpPrice, Number(pips.toFixed(1)), Number(floatingUsd.toFixed(2)), "TP_TARGET");
       changed = true;
       continue;
     }
 
+    // 5. Update ProfitLock per posisi
     if (lockEnabled && floatingR >= lockTriggerR) {
       const lockOffsetPoints = (lockSecureR * slPips) / 10;
       const newSl = pos.side === "BUY" ? entry + lockOffsetPoints : entry - lockOffsetPoints;
@@ -403,7 +413,7 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
     availableSlots,
     Math.max(1, Number(customEntries ?? cfg.entriesPerSignal ?? 5))
   );
-  const slPips = Number(cfg.slPipsDefault || 12.0);
+  const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? 6.0));
   const tpPips = Number((slPips * Number(cfg.rrTarget || 1.5)).toFixed(1));
   const lot = computeLot(slPips);
   const entryPrice = Number(state.livePrice || 3630.4);
@@ -682,7 +692,7 @@ const server = http.createServer(async (req, res) => {
         side: String(t.side || "BUY").toUpperCase(),
         lot: Number(t.lot || 0.01),
         entry: Number(t.entry || state.livePrice || 3630.4),
-        slPips: Number(t.slPips || 12),
+        slPips: Number(t.slPips || 6),
         tpPips: Number(t.tpPips || 18),
         pips: Number(t.pips || 0),
         score: Number(t.score || 75),

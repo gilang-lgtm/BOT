@@ -2,6 +2,7 @@ import http from "http";
 import fs from "fs";
 import path from "path";
 import { URL, fileURLToPath } from "url";
+import { makeExecutor } from "./executor.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,6 +18,13 @@ const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
 const LIVE_PRICE_API_KEY = String(process.env.LIVE_PRICE_API_KEY || "").trim();
 const LIVE_PRICE_PROVIDER = String(process.env.LIVE_PRICE_PROVIDER || "twelvedata").trim().toLowerCase();
 const LIVE_POLL_INTERVAL_MS = Math.max(2500, Number(process.env.LIVE_POLL_INTERVAL_MS || 4000));
+const EXECUTION_MODE = String(process.env.EXECUTION_MODE || process.env.EXECUTION || "paper").trim().toLowerCase();
+const BROKER_SYMBOL = String(process.env.BROKER_SYMBOL || "XAU/USD").trim();
+
+function normalizeEnv(rawEnv) {
+  const val = String(rawEnv || "").trim().toLowerCase();
+  return val === "real" ? "real" : "demo";
+}
 
 function getTodayIsoWib() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
@@ -97,35 +105,59 @@ function ensureBarsCurrentTime(bars, fallbackPrice) {
   return bars;
 }
 
+const DEFAULT_RISK_CONFIG = {
+  lotMode: "fixed_lot",
+  fixedLot: 0.01,
+  riskPercent: 1.0,
+  maxLot: 0.5,
+  entriesPerSignal: 2,
+  quickCloseEnabled: true,
+  quickClosePips: 5.0,
+  quickCloseUsd: 0.5,
+  slPipsDefault: 10.0,
+  maxLossUsdPerPos: 1.0,
+  rrTarget: 1.5,
+  slBufferAtr: 0.15,
+  ddGuardEnabled: true,
+  maxDailyLossR: 3.0,
+  maxDailyLossPct: 5.0,
+  maxConsecLoss: 3,
+  maxOpenTrades: 10,
+  profitLockEnabled: true,
+  lockTriggerR: 0.6,
+  lockSecureR: 0.3,
+};
+
+function createDefaultAccountState(env = "demo", baseBalance = 100) {
+  return {
+    broker: "exness",
+    env,
+    isAutoExec: true,
+    isPaused: false,
+    syncBalanceFromBroker: true,
+    initialBalance: baseBalance,
+    balance: baseBalance,
+    equity: baseBalance,
+    currentSpreadPips: 1.8,
+    brokerAccount: {
+      broker: "exness",
+      env,
+      balance: baseBalance,
+      equity: baseBalance,
+      syncBalanceFromBroker: true,
+      lastSyncAt: null,
+    },
+    riskConfig: { ...DEFAULT_RISK_CONFIG },
+    openPositions: [],
+    journal: [],
+    lastAutoSignalAt: 0,
+  };
+}
+
 const DEFAULT_STATE = {
-  isAutoExec: true,
-  isPaused: false,
-  initialBalance: 100,
-  balance: 100,
-  currentSpreadPips: 1.8,
+  broker: "exness",
+  activeEnv: "demo",
   livePrice: 3630.4,
-  riskConfig: {
-    lotMode: "fixed_lot",
-    fixedLot: 0.01,
-    riskPercent: 1.0,
-    maxLot: 0.5,
-    entriesPerSignal: 2,
-    quickCloseEnabled: true,
-    quickClosePips: 5.0,
-    quickCloseUsd: 0.5,
-    slPipsDefault: 10.0,
-    maxLossUsdPerPos: 1.0,
-    rrTarget: 1.5,
-    slBufferAtr: 0.15,
-    ddGuardEnabled: true,
-    maxDailyLossR: 3.0,
-    maxDailyLossPct: 5.0,
-    maxConsecLoss: 3,
-    maxOpenTrades: 10,
-    profitLockEnabled: true,
-    lockTriggerR: 0.6,
-    lockSecureR: 0.3,
-  },
   sessionConfig: {
     enabled: false,
     asia: true,
@@ -154,17 +186,18 @@ const DEFAULT_STATE = {
     reasons: [
       "+ Analisa detail badan candle, wick penolakan, & swing high/low M1",
       `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
-      "+ Twelve Data Real-Time Feed & Log VPS aktif",
+      "+ Exness Demo/Real Sync & Twelve Data Feed aktif",
     ],
   },
   bars: createInitialBars(3630.4, 80),
-  openPositions: [],
-  journal: [],
-  lastAutoSignalAt: 0,
+  accounts: {
+    demo: createDefaultAccountState("demo", 100),
+    real: createDefaultAccountState("real", 100),
+  },
 };
 
 let state = JSON.parse(JSON.stringify(DEFAULT_STATE));
-let lastMt5HeartbeatAt = 0;
+let lastMt5HeartbeatAt = { demo: 0, real: 0 };
 let lastExternalLiveAt = 0;
 let lastWsTickAt = 0;
 let liveFeedSource = "SIMULATION";
@@ -173,6 +206,63 @@ let tdWs = null;
 let tdPingTimer = null;
 let tdReconnectTimer = null;
 let isShuttingDown = false;
+
+function getAccount(env) {
+  const targetEnv = normalizeEnv(env || state.activeEnv || "demo");
+  if (!state.accounts || typeof state.accounts !== "object") {
+    state.accounts = {
+      demo: createDefaultAccountState("demo", 100),
+      real: createDefaultAccountState("real", 100),
+    };
+  }
+  if (!state.accounts[targetEnv]) {
+    state.accounts[targetEnv] = createDefaultAccountState(targetEnv, 100);
+  }
+  const acc = state.accounts[targetEnv];
+  acc.env = targetEnv;
+  acc.broker = "exness";
+  acc.riskConfig = { ...DEFAULT_RISK_CONFIG, ...(acc.riskConfig || {}) };
+  if (!acc.brokerAccount || typeof acc.brokerAccount !== "object") {
+    acc.brokerAccount = {
+      broker: "exness",
+      env: targetEnv,
+      balance: Number(acc.balance ?? 100),
+      equity: Number(acc.equity ?? acc.balance ?? 100),
+      syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
+      lastSyncAt: null,
+    };
+  }
+  if (!Array.isArray(acc.openPositions)) acc.openPositions = [];
+  if (!Array.isArray(acc.journal)) acc.journal = [];
+  return acc;
+}
+
+function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
+  const numBal = Number(incomingBalance);
+  if (!Number.isFinite(numBal) || numBal < 0) return;
+
+  const numEq =
+    incomingEquity !== null && incomingEquity !== undefined && Number.isFinite(Number(incomingEquity))
+      ? Number(incomingEquity)
+      : numBal;
+
+  acc.brokerAccount = {
+    ...(acc.brokerAccount || {}),
+    broker: "exness",
+    env: acc.env,
+    balance: Number(numBal.toFixed(2)),
+    equity: Number(numEq.toFixed(2)),
+    syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
+    lastSyncAt: new Date().toISOString(),
+  };
+
+  acc.equity = Number(numEq.toFixed(2));
+
+  if (acc.syncBalanceFromBroker !== false) {
+    acc.balance = Number(numBal.toFixed(2));
+    acc.initialBalance = Number(numBal.toFixed(2));
+  }
+}
 
 function saveStateToDisk() {
   try {
@@ -193,13 +283,20 @@ function loadStateFromDisk() {
     if (fs.existsSync(STATE_FILE_PATH)) {
       const raw = fs.readFileSync(STATE_FILE_PATH, "utf8");
       const parsed = JSON.parse(raw);
+
+      const legacyDemo = createDefaultAccountState("demo", Number(parsed.initialBalance ?? parsed.balance ?? 100));
+      if (parsed.riskConfig) legacyDemo.riskConfig = { ...DEFAULT_RISK_CONFIG, ...parsed.riskConfig };
+      if (Number.isFinite(Number(parsed.balance))) legacyDemo.balance = Number(parsed.balance);
+      if (Number.isFinite(Number(parsed.initialBalance))) legacyDemo.initialBalance = Number(parsed.initialBalance);
+      if (Number.isFinite(Number(parsed.currentSpreadPips))) legacyDemo.currentSpreadPips = Number(parsed.currentSpreadPips);
+      if (Array.isArray(parsed.openPositions)) legacyDemo.openPositions = parsed.openPositions;
+      if (Array.isArray(parsed.journal)) legacyDemo.journal = parsed.journal;
+      if (parsed.lastAutoSignalAt) legacyDemo.lastAutoSignalAt = Number(parsed.lastAutoSignalAt);
+
       state = {
         ...JSON.parse(JSON.stringify(DEFAULT_STATE)),
         ...parsed,
-        riskConfig: {
-          ...DEFAULT_STATE.riskConfig,
-          ...(parsed.riskConfig || {}),
-        },
+        activeEnv: normalizeEnv(parsed.activeEnv || parsed.brokerEnv || "demo"),
         sessionConfig: {
           ...DEFAULT_STATE.sessionConfig,
           ...(parsed.sessionConfig || {}),
@@ -212,15 +309,23 @@ function loadStateFromDisk() {
           ...DEFAULT_STATE.aiEvaluation,
           ...(parsed.aiEvaluation || {}),
         },
+        accounts: {
+          demo: parsed.accounts?.demo ? { ...legacyDemo, ...parsed.accounts.demo } : legacyDemo,
+          real: parsed.accounts?.real
+            ? { ...createDefaultAccountState("real", 100), ...parsed.accounts.real }
+            : createDefaultAccountState("real", 100),
+        },
       };
+
+      getAccount("demo");
+      getAccount("real");
       state.bars = ensureBarsCurrentTime(state.bars, state.livePrice);
-      if (!Array.isArray(state.openPositions)) state.openPositions = [];
-      if (!Array.isArray(state.journal)) state.journal = [];
+
       writeVpsLog("INFO", "STATE_DISK", "State berhasil dimuat dari disk", {
         path: STATE_FILE_PATH,
-        journalCount: state.journal.length,
-        openCount: state.openPositions.length,
-        balance: state.balance,
+        activeEnv: state.activeEnv,
+        demoBalance: state.accounts.demo.balance,
+        realBalance: state.accounts.real.balance,
       });
     } else {
       saveStateToDisk();
@@ -360,24 +465,24 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
   };
 }
 
-function calcFloatingMetrics(pos, currentPrice) {
+function calcFloatingMetrics(acc, pos, currentPrice) {
   const entry = Number(pos.entry);
   const lot = Number(pos.lot || 0.01);
   const diffPoints = pos.side === "BUY" ? currentPrice - entry : entry - currentPrice;
   const pips = diffPoints * 10;
   const floatingUsd = diffPoints * 100 * lot;
-  const slPips = Math.max(0.5, Number(pos.slPips || state.riskConfig.slPipsDefault || 10));
+  const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || 10));
   const slUsd = Math.max(0.01, slPips * 0.1 * 100 * lot);
   const floatingR = floatingUsd / slUsd;
   return { pips, floatingUsd, floatingR, slUsd };
 }
 
-function getDailyStats() {
+function getDailyStats(acc) {
   const today = getTodayIsoWib();
-  const todayClosed = state.journal.filter((j) => j.date === today && j.side !== "SKIP" && Number(j.r || 0) !== 0);
-  const dailyR = todayClosed.reduce((acc, t) => acc + Number(t.r || 0), 0);
-  const dailyUsd = todayClosed.reduce((acc, t) => acc + Number(t.profitUsd || 0), 0);
-  const base = Number(state.initialBalance || state.balance || 100);
+  const todayClosed = acc.journal.filter((j) => j.date === today && j.side !== "SKIP" && Number(j.r || 0) !== 0);
+  const dailyR = todayClosed.reduce((accSum, t) => accSum + Number(t.r || 0), 0);
+  const dailyUsd = todayClosed.reduce((accSum, t) => accSum + Number(t.profitUsd || 0), 0);
+  const base = Number(acc.initialBalance || acc.balance || 100);
   const dailyPct = base > 0 ? (dailyUsd / base) * 100 : 0;
 
   let consecLosses = 0;
@@ -414,10 +519,10 @@ function getSessionStatusWib() {
   return { ok: false, label: `Closed (${wibTime} WIB)` };
 }
 
-function checkGuards() {
-  const rCfg = state.riskConfig;
+function checkGuards(acc) {
+  const rCfg = acc.riskConfig;
   const sCfg = state.sessionConfig;
-  const { dailyR, dailyPct, consecLosses } = getDailyStats();
+  const { dailyR, dailyPct, consecLosses } = getDailyStats(acc);
 
   if (rCfg.ddGuardEnabled) {
     if (dailyR <= -Math.abs(Number(rCfg.maxDailyLossR || 3.0))) {
@@ -429,13 +534,13 @@ function checkGuards() {
     if (consecLosses >= Number(rCfg.maxConsecLoss || 3)) {
       return { blocked: true, reason: `Max SL Beruntun (${consecLosses}x SL)` };
     }
-    if (state.openPositions.length >= Number(rCfg.maxOpenTrades || 10)) {
-      return { blocked: true, reason: `Max Posisi Aktif (${state.openPositions.length}/${rCfg.maxOpenTrades})` };
+    if (acc.openPositions.length >= Number(rCfg.maxOpenTrades || 10)) {
+      return { blocked: true, reason: `Max Posisi Aktif (${acc.openPositions.length}/${rCfg.maxOpenTrades})` };
     }
   }
 
-  if (sCfg.spreadGuardEnabled && Number(state.currentSpreadPips) > Number(sCfg.maxSpreadPips || 3.5)) {
-    return { blocked: true, reason: `Spread Tinggi (${state.currentSpreadPips}p > ${sCfg.maxSpreadPips}p)` };
+  if (sCfg.spreadGuardEnabled && Number(acc.currentSpreadPips) > Number(sCfg.maxSpreadPips || 3.5)) {
+    return { blocked: true, reason: `Spread Tinggi (${acc.currentSpreadPips}p > ${sCfg.maxSpreadPips}p)` };
   }
 
   const sess = getSessionStatusWib();
@@ -446,29 +551,35 @@ function checkGuards() {
   return { blocked: false, reason: "" };
 }
 
-function computeLot(slPips) {
-  const cfg = state.riskConfig;
+function computeLot(acc, slPips) {
+  const cfg = acc.riskConfig;
   if (cfg.lotMode === "fixed_lot") {
     return Number(Math.max(0.01, Number(cfg.fixedLot || 0.01)).toFixed(2));
   }
-  const riskMoney = Number(state.balance || 100) * (Number(cfg.riskPercent || 1.0) / 100);
+  const riskMoney = Number(acc.balance || 100) * (Number(cfg.riskPercent || 1.0) / 100);
   const slUsdPerLot = Math.max(0.1, Number(slPips || 10) * 0.1 * 100);
   let lot = riskMoney / slUsdPerLot;
   lot = Math.min(lot, Number(cfg.maxLot || 0.5));
   return Number(Math.max(0.01, lot).toFixed(2));
 }
 
-function closeSinglePositionToJournal(pos, closePrice, pips, realizedUsd, reasonLabel) {
+function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, reasonLabel) {
   const lot = Number(pos.lot || 0.01);
-  const slPips = Math.max(0.5, Number(pos.slPips || state.riskConfig.slPipsDefault || 10));
+  const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || 10));
   const slUsd = Math.max(0.01, slPips * 0.1 * 100 * lot);
   const roundedUsd = Number(realizedUsd.toFixed(2));
   const realizedR = Number((roundedUsd / slUsd).toFixed(2));
 
-  state.balance = Number((Number(state.balance) + roundedUsd).toFixed(2));
+  acc.balance = Number((Number(acc.balance) + roundedUsd).toFixed(2));
+  acc.equity = Number((Number(acc.equity ?? acc.balance) + roundedUsd).toFixed(2));
+  if (acc.syncBalanceFromBroker !== false && acc.brokerAccount) {
+    acc.brokerAccount.balance = acc.balance;
+    acc.brokerAccount.equity = acc.equity;
+  }
 
-  state.journal.unshift({
+  acc.journal.unshift({
     id: pos.id,
+    env: acc.env,
     pair: pos.pair || "XAU/USD",
     leg: pos.leg || "",
     timeframe: pos.timeframe || "M1",
@@ -490,7 +601,7 @@ function closeSinglePositionToJournal(pos, closePrice, pips, realizedUsd, reason
   writeVpsLog(
     roundedUsd >= 0 ? "INFO" : "WARN",
     "CLOSE_POS",
-    `Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
+    `[${acc.env.toUpperCase()}] Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
     {
       id: pos.id,
       entry: pos.entry,
@@ -498,13 +609,13 @@ function closeSinglePositionToJournal(pos, closePrice, pips, realizedUsd, reason
       pips: Number(pips.toFixed(1)),
       profitUsd: roundedUsd,
       r: realizedR,
-      balance: state.balance,
+      balance: acc.balance,
     }
   );
 }
 
-function monitorPositionsIndividually(currentPrice) {
-  const cfg = state.riskConfig || {};
+function monitorAccountPositions(acc, currentPrice) {
+  const cfg = acc.riskConfig || {};
   const quickCloseEnabled = cfg.quickCloseEnabled !== false;
   const targetUsdPerSinglePos = Number(cfg.quickCloseUsd ?? 0.5);
   const minQuickPips = Number(cfg.quickClosePips ?? 5.0);
@@ -517,18 +628,20 @@ function monitorPositionsIndividually(currentPrice) {
   let changed = false;
   const stillOpen = [];
 
-  for (const pos of state.openPositions) {
-    const { pips, floatingUsd, floatingR } = calcFloatingMetrics(pos, currentPrice);
+  for (const pos of acc.openPositions) {
+    const { pips, floatingUsd, floatingR } = calcFloatingMetrics(acc, pos, currentPrice);
     const entry = Number(pos.entry);
     const slPips = Math.max(0.5, Number(pos.slPips || slPipsDefault));
     const slPoints = slPips / 10;
     const hardSlPrice = pos.side === "BUY" ? entry - slPoints : entry + slPoints;
-    const tpPrice = Number(pos.tp || (pos.side === "BUY" ? entry + (Number(pos.tpPips || 15) / 10) : entry - (Number(pos.tpPips || 15) / 10)));
+    const tpPrice = Number(
+      pos.tp || (pos.side === "BUY" ? entry + (Number(pos.tpPips || 15) / 10) : entry - (Number(pos.tpPips || 15) / 10))
+    );
 
     if (maxLossUsdPerPos > 0 && floatingUsd <= -Math.abs(maxLossUsdPerPos)) {
       const cappedLoss = -Math.min(Math.abs(floatingUsd), Math.abs(maxLossUsdPerPos));
       const cappedPips = -(Math.abs(cappedLoss) / (100 * Number(pos.lot || 0.01))) * 10;
-      closeSinglePositionToJournal(pos, currentPrice, Number(cappedPips.toFixed(1)), cappedLoss, "MAX_LOSS_PER_POS");
+      closeSinglePositionToJournal(acc, pos, currentPrice, Number(cappedPips.toFixed(1)), cappedLoss, "MAX_LOSS_PER_POS");
       changed = true;
       continue;
     }
@@ -536,7 +649,7 @@ function monitorPositionsIndividually(currentPrice) {
     const hitSl = pos.side === "BUY" ? currentPrice <= hardSlPrice : currentPrice >= hardSlPrice;
     if (hitSl) {
       const lossUsd = -Math.abs(slPips * 0.1 * 100 * Number(pos.lot || 0.01));
-      closeSinglePositionToJournal(pos, hardSlPrice, -slPips, lossUsd, "STOP_LOSS");
+      closeSinglePositionToJournal(acc, pos, hardSlPrice, -slPips, lossUsd, "STOP_LOSS");
       changed = true;
       continue;
     }
@@ -548,14 +661,14 @@ function monitorPositionsIndividually(currentPrice) {
       pips >= minQuickPips;
 
     if (hitSinglePosTp) {
-      closeSinglePositionToJournal(pos, currentPrice, Number(pips.toFixed(1)), Number(floatingUsd.toFixed(2)), "TP_PER_POS");
+      closeSinglePositionToJournal(acc, pos, currentPrice, Number(pips.toFixed(1)), Number(floatingUsd.toFixed(2)), "TP_PER_POS");
       changed = true;
       continue;
     }
 
     const hitFullTp = pos.side === "BUY" ? currentPrice >= tpPrice : currentPrice <= tpPrice;
     if (hitFullTp) {
-      closeSinglePositionToJournal(pos, tpPrice, Number(pips.toFixed(1)), Number(floatingUsd.toFixed(2)), "TP_TARGET");
+      closeSinglePositionToJournal(acc, pos, tpPrice, Number(pips.toFixed(1)), Number(floatingUsd.toFixed(2)), "TP_TARGET");
       changed = true;
       continue;
     }
@@ -567,20 +680,10 @@ function monitorPositionsIndividually(currentPrice) {
         pos.slCurrent = Number(newSl.toFixed(2));
         pos.lockStatus = `LOCKED +${lockSecureR}R`;
         changed = true;
-        writeVpsLog("INFO", "PROFIT_LOCK", `ProfitLock aktif pada ${pos.id}`, {
-          side: pos.side,
-          newSl: pos.slCurrent,
-          lock: pos.lockStatus,
-        });
       } else if (pos.side === "SELL" && newSl < Number(pos.slCurrent)) {
         pos.slCurrent = Number(newSl.toFixed(2));
         pos.lockStatus = `LOCKED +${lockSecureR}R`;
         changed = true;
-        writeVpsLog("INFO", "PROFIT_LOCK", `ProfitLock aktif pada ${pos.id}`, {
-          side: pos.side,
-          newSl: pos.slCurrent,
-          lock: pos.lockStatus,
-        });
       }
     } else if (!pos.lockStatus) {
       pos.lockStatus = "ACTIVE";
@@ -591,16 +694,64 @@ function monitorPositionsIndividually(currentPrice) {
     stillOpen.push(pos);
   }
 
-  if (changed || stillOpen.length !== state.openPositions.length) {
-    state.openPositions = stillOpen;
+  if (changed || stillOpen.length !== acc.openPositions.length) {
+    acc.openPositions = stillOpen;
+    return true;
+  }
+  return false;
+}
+
+function monitorAllAccountsPositions(currentPrice) {
+  const dChanged = monitorAccountPositions(getAccount("demo"), currentPrice);
+  const rChanged = monitorAccountPositions(getAccount("real"), currentPrice);
+  if (dChanged || rChanged) {
     saveStateToDisk();
   }
 }
 
-function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customEntries = null, sourceMode = "AUTO") {
+async function dispatchToExecutor(acc, pos) {
+  if (EXECUTION_MODE !== "metaapi") return null;
+  const prevAccountId = process.env.METAAPI_ACCOUNT_ID;
+  const prevLotSize = process.env.LOT_SIZE;
+  const prevSymbol = process.env.BROKER_SYMBOL;
+
+  const envSpecificAccountId =
+    acc.env === "real"
+      ? process.env.METAAPI_ACCOUNT_ID_REAL || process.env.METAAPI_ACCOUNT_ID
+      : process.env.METAAPI_ACCOUNT_ID_DEMO || process.env.METAAPI_ACCOUNT_ID;
+
+  if (envSpecificAccountId) process.env.METAAPI_ACCOUNT_ID = envSpecificAccountId;
+  process.env.LOT_SIZE = String(pos.lot);
+  process.env.BROKER_SYMBOL = BROKER_SYMBOL;
+
+  try {
+    const exec = makeExecutor("metaapi");
+    const res = await exec.open({
+      id: pos.id,
+      pair: pos.pair || "XAU/USD",
+      side: pos.side,
+      entry: pos.entry,
+      sl: pos.slCurrent,
+      tp1: pos.tp,
+    });
+    return res;
+  } finally {
+    if (prevAccountId !== undefined) process.env.METAAPI_ACCOUNT_ID = prevAccountId;
+    else delete process.env.METAAPI_ACCOUNT_ID;
+    if (prevLotSize !== undefined) process.env.LOT_SIZE = prevLotSize;
+    else delete process.env.LOT_SIZE;
+    if (prevSymbol !== undefined) process.env.BROKER_SYMBOL = prevSymbol;
+    else delete process.env.BROKER_SYMBOL;
+  }
+}
+
+async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = null, customEntries = null, sourceMode = "AUTO") {
+  const acc = getAccount(env);
+
   if (side === "SKIP") {
-    state.journal.unshift({
+    acc.journal.unshift({
       id: `skip_${Date.now()}`,
+      env: acc.env,
       pair: "XAU/USD",
       timeframe: tfLabel,
       side: "SKIP",
@@ -616,19 +767,18 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
       time: getNowTimeWib(),
     });
     saveStateToDisk();
-    writeVpsLog("INFO", "SIGNAL_SKIP", "Sinyal SKIP dicatat ke jurnal", { tf: tfLabel, mode: sourceMode });
     return { ok: true, opened: 0 };
   }
 
-  const guard = checkGuards();
+  const guard = checkGuards(acc);
   if (guard.blocked) {
-    writeVpsLog("WARN", "GUARD_BLOCK", `Entry ${side} ditahan oleh guard: ${guard.reason}`, { mode: sourceMode });
+    writeVpsLog("WARN", "GUARD_BLOCK", `[${acc.env.toUpperCase()}] Entry ${side} ditahan: ${guard.reason}`, { mode: sourceMode });
     return { ok: false, blocked: true, reason: guard.reason };
   }
 
-  const cfg = state.riskConfig;
+  const cfg = acc.riskConfig;
   const maxOpen = Number(cfg.maxOpenTrades || 10);
-  const availableSlots = Math.max(0, maxOpen - state.openPositions.length);
+  const availableSlots = Math.max(0, maxOpen - acc.openPositions.length);
   if (availableSlots <= 0) {
     return { ok: false, blocked: true, reason: `Max Posisi Aktif (${maxOpen})` };
   }
@@ -639,7 +789,7 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
   );
   const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? 10.0));
   const tpPips = Number((slPips * Number(cfg.rrTarget || 1.5)).toFixed(1));
-  const lot = computeLot(slPips);
+  const lot = computeLot(acc, slPips);
   const entryPrice = Number(state.livePrice || 3630.4);
   const score = Number(scoreOverride ?? state.aiEvaluation.score ?? 75);
 
@@ -651,7 +801,8 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
   const created = [];
   for (let i = 1; i <= entriesCount; i++) {
     const pos = {
-      id: `pos_${Date.now()}_${i}_${Math.floor(Math.random() * 1000)}`,
+      id: `pos_${acc.env}_${Date.now()}_${i}_${Math.floor(Math.random() * 1000)}`,
+      env: acc.env,
       pair: "XAU/USD",
       leg: entriesCount > 1 ? `Leg ${i}/${entriesCount}` : "Single",
       timeframe: tfLabel,
@@ -668,7 +819,17 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
       lockStatus: "ACTIVE",
       openedAt: new Date().toISOString(),
     };
-    state.openPositions.push(pos);
+
+    if (EXECUTION_MODE === "metaapi" && sourceMode !== "AUTO_M1_SIM") {
+      try {
+        const execInfo = await dispatchToExecutor(acc, pos);
+        if (execInfo?.note) pos.brokerNote = execInfo.note;
+      } catch (err) {
+        writeVpsLog("ERROR", "EXECUTOR", `Gagal kirim order ke MetaApi (${acc.env}): ${err.message}`);
+      }
+    }
+
+    acc.openPositions.push(pos);
     created.push(pos);
   }
 
@@ -682,7 +843,7 @@ function openSignalPositions(side, tfLabel = "M1", scoreOverride = null, customE
   };
 
   saveStateToDisk();
-  writeVpsLog("INFO", "OPEN_POS", `Membuka ${created.length} posisi ${side} (${sourceMode})`, {
+  writeVpsLog("INFO", "OPEN_POS", `[${acc.env.toUpperCase()}] Membuka ${created.length} posisi ${side} (${sourceMode})`, {
     entry: Number(entryPrice.toFixed(2)),
     lot,
     slPips,
@@ -699,7 +860,6 @@ function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS") {
 
   state.bars = ensureBarsCurrentTime(state.bars, numericPrice);
   const prevPrice = Number(state.livePrice || numericPrice);
-  const priceChanged = Math.abs(numericPrice - prevPrice) >= 0.01;
   state.livePrice = Number(numericPrice.toFixed(2));
   liveFeedSource = sourceName;
   if (sourceName !== "SIMULATION" && sourceName !== "MICRO_TICK") {
@@ -728,31 +888,28 @@ function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS") {
   const evalM1 = evaluateM1ScalpSetup(state.bars, state.livePrice);
   state.aiEvaluation = evalM1;
 
-  if (priceChanged && sourceName.startsWith("TWELVEDATA")) {
-    writeVpsLog("DEBUG", "TD_TICK", `Harga ${sourceName}: ${state.livePrice.toFixed(2)}`, {
-      side: evalM1.side,
-      score: evalM1.score,
-      decision: evalM1.decision,
-    });
-  }
-
-  if (
-    state.isAutoExec &&
-    !state.isPaused &&
-    state.openPositions.length === 0 &&
-    Date.now() - Number(state.lastAutoSignalAt || 0) >= 45000
-  ) {
-    const guard = checkGuards();
-    if (!guard.blocked && evalM1.decision === "VALID" && evalM1.score >= MIN_AI_SCORE) {
-      state.lastAutoSignalAt = Date.now();
-      openSignalPositions(evalM1.side, "M1", evalM1.score, null, "AUTO_M1");
+  for (const envName of ["demo", "real"]) {
+    const acc = getAccount(envName);
+    const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
+    if (
+      !mt5Recent &&
+      acc.isAutoExec &&
+      !acc.isPaused &&
+      acc.openPositions.length === 0 &&
+      Date.now() - Number(acc.lastAutoSignalAt || 0) >= 45000
+    ) {
+      const guard = checkGuards(acc);
+      if (!guard.blocked && evalM1.decision === "VALID" && evalM1.score >= MIN_AI_SCORE) {
+        acc.lastAutoSignalAt = Date.now();
+        openSignalPositions(envName, evalM1.side, "M1", evalM1.score, null, "AUTO_M1");
+      }
     }
   }
 
-  monitorPositionsIndividually(state.livePrice);
+  monitorAllAccountsPositions(state.livePrice);
 }
 
-/* ================= TWELVE DATA REALTIME WEBSOCKET (NATIVE NODE 22) + REST BACKUP ================= */
+/* ================= TWELVE DATA REALTIME WEBSOCKET + REST BACKUP ================= */
 function connectTwelveDataWebSocket() {
   if (!LIVE_PRICE_API_KEY || isShuttingDown) return;
   if (typeof globalThis.WebSocket !== "function") {
@@ -770,7 +927,7 @@ function connectTwelveDataWebSocket() {
   }
 
   const wsUrl = `wss://ws.twelvedata.com/v1/quotes/price?apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
-  writeVpsLog("INFO", "TD_WS", "Menghubungkan ke Twelve Data Real-Time WebSocket (native)...");
+  writeVpsLog("INFO", "TD_WS", "Menghubungkan ke Twelve Data Real-Time WebSocket...");
 
   const ws = new globalThis.WebSocket(wsUrl);
   tdWs = ws;
@@ -794,8 +951,9 @@ function connectTwelveDataWebSocket() {
   });
 
   ws.addEventListener("message", (event) => {
-    if (state.isPaused) return;
-    if (Date.now() - lastMt5HeartbeatAt < 10000) return;
+    const activeAcc = getAccount(state.activeEnv);
+    if (activeAcc.isPaused) return;
+    if (Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000) return;
 
     try {
       const rawText = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
@@ -803,10 +961,6 @@ function connectTwelveDataWebSocket() {
       if (msg.event === "price" && msg.price !== undefined && !Number.isNaN(Number(msg.price))) {
         lastWsTickAt = Date.now();
         applyIncomingPrice(Number(msg.price), "TWELVEDATA_WS");
-      } else if (msg.event === "subscribe-status") {
-        writeVpsLog("INFO", "TD_WS", "Status subscribe Twelve Data", { status: msg.status, success: msg.success });
-      } else if (msg.status === "error") {
-        writeVpsLog("WARN", "TD_WS", "Pesan error dari Twelve Data WS", { message: msg.message, code: msg.code });
       }
     } catch (err) {
       writeVpsLog("ERROR", "TD_WS", "Gagal parse pesan WebSocket Twelve Data", { error: err.message });
@@ -819,9 +973,7 @@ function connectTwelveDataWebSocket() {
       tdPingTimer = null;
     }
     if (!isShuttingDown) {
-      writeVpsLog("WARN", "TD_WS", `WebSocket tertutup (${event?.code || 0}), reconnect dalam 3 detik`, {
-        reason: event?.reason || "",
-      });
+      writeVpsLog("WARN", "TD_WS", `WebSocket tertutup (${event?.code || 0}), reconnect dalam 3 detik`);
       tdReconnectTimer = setTimeout(connectTwelveDataWebSocket, 3000);
     }
   });
@@ -832,8 +984,10 @@ function connectTwelveDataWebSocket() {
 }
 
 async function fetchTwelveDataRestBackup() {
-  if (!LIVE_PRICE_API_KEY || state.isPaused) return;
-  if (Date.now() - lastMt5HeartbeatAt < 10000) return;
+  if (!LIVE_PRICE_API_KEY) return;
+  const activeAcc = getAccount(state.activeEnv);
+  if (activeAcc.isPaused) return;
+  if (Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000) return;
   if (Date.now() - lastWsTickAt < 3500) return;
 
   try {
@@ -843,17 +997,12 @@ async function fetchTwelveDataRestBackup() {
         : `https://api.twelvedata.com/price?symbol=XAU/USD&apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
 
     const res = await fetch(endpoint);
-    if (!res.ok) {
-      writeVpsLog("WARN", "TD_REST", `HTTP ${res.status} dari REST price feed`);
-      return;
-    }
+    if (!res.ok) return;
     const data = await res.json();
     const rawPrice = LIVE_PRICE_PROVIDER === "finnhub" ? data?.c : data?.price;
 
     if (rawPrice !== undefined && !Number.isNaN(Number(rawPrice))) {
       applyIncomingPrice(Number(rawPrice), "TWELVEDATA_REST");
-    } else if (data?.message) {
-      writeVpsLog("WARN", "TD_REST", "Respon REST feed", { message: data.message, code: data.code });
     }
   } catch (err) {
     writeVpsLog("ERROR", "TD_REST", "Gagal mengambil harga REST Twelve Data", { error: err.message });
@@ -861,9 +1010,10 @@ async function fetchTwelveDataRestBackup() {
 }
 
 function advanceMarketTick() {
-  if (state.isPaused) return;
+  const activeAcc = getAccount(state.activeEnv);
+  if (activeAcc.isPaused) return;
 
-  const mt5Recent = Date.now() - lastMt5HeartbeatAt < 10000;
+  const mt5Recent = Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000;
   const freshExternalTick = Date.now() - lastExternalLiveAt < 4000;
 
   if (!mt5Recent && !freshExternalTick) {
@@ -872,8 +1022,67 @@ function advanceMarketTick() {
     const nextPrice = Number(Math.max(1500, prevPrice + microStep).toFixed(2));
     applyIncomingPrice(nextPrice, LIVE_PRICE_API_KEY ? "MICRO_TICK" : "SIMULATION");
   } else {
-    monitorPositionsIndividually(Number(state.livePrice));
+    monitorAllAccountsPositions(Number(state.livePrice));
   }
+}
+
+function resolveRequestEnv(req, parsedUrl, body = null) {
+  const candidate =
+    body?.env ||
+    body?.accountEnv ||
+    parsedUrl.searchParams.get("env") ||
+    req.headers["x-account-env"] ||
+    state.activeEnv ||
+    "demo";
+  return normalizeEnv(candidate);
+}
+
+function buildStateResponsePayload(env, tf = "1") {
+  const targetEnv = normalizeEnv(env);
+  const acc = getAccount(targetEnv);
+  const sess = getSessionStatusWib();
+  const mt5Connected = Date.now() - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
+  const isLiveFeedActive = mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 15000);
+
+  const flatState = {
+    broker: "exness",
+    brokerEnv: targetEnv,
+    activeEnv: state.activeEnv,
+    executionMode: EXECUTION_MODE,
+    isAutoExec: acc.isAutoExec,
+    isPaused: acc.isPaused,
+    syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
+    initialBalance: acc.initialBalance,
+    balance: acc.balance,
+    equity: acc.equity ?? acc.balance,
+    currentSpreadPips: acc.currentSpreadPips,
+    brokerAccount: acc.brokerAccount,
+    riskConfig: acc.riskConfig,
+    sessionConfig: state.sessionConfig,
+    newsConfig: state.newsConfig,
+    aiEvaluation: state.aiEvaluation,
+    openPositions: acc.openPositions,
+    journal: acc.journal,
+    livePrice: state.livePrice,
+  };
+
+  return {
+    ok: true,
+    tf,
+    broker: "exness",
+    env: targetEnv,
+    mt5Connected,
+    liveFeedActive: isLiveFeedActive,
+    liveFeedSource,
+    livePrice: state.livePrice,
+    marketCondition: {
+      bias: state.aiEvaluation?.side === "SELL" ? "M1 Bearish / Sell" : "M1 Bullish / Buy",
+      session: sess.label,
+      newsStatus: state.newsConfig?.enabled ? "GUARD ON" : "NONE",
+    },
+    bars: state.bars,
+    state: flatState,
+  };
 }
 
 function sendJson(res, statusCode, payload) {
@@ -881,7 +1090,7 @@ function sendJson(res, statusCode, payload) {
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env",
   });
   res.end(JSON.stringify(payload));
 }
@@ -927,7 +1136,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env",
     });
     res.end();
     return;
@@ -956,26 +1165,32 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, message: "Email atau password salah" });
     }
 
+    if (req.method === "POST" && pathname === "/api/broker/account") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      state.activeEnv = targetEnv;
+      const acc = getAccount(targetEnv);
+
+      if (typeof body.syncBalanceFromBroker === "boolean") {
+        acc.syncBalanceFromBroker = body.syncBalanceFromBroker;
+        acc.brokerAccount.syncBalanceFromBroker = body.syncBalanceFromBroker;
+      }
+      if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
+        applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
+      }
+
+      saveStateToDisk();
+      writeVpsLog("INFO", "BROKER_ENV", `Akun Exness aktif diubah ke ${targetEnv.toUpperCase()}`, {
+        balance: acc.balance,
+        syncBalanceFromBroker: acc.syncBalanceFromBroker,
+      });
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, parsedUrl.searchParams.get("tf") || "1"));
+    }
+
     if (req.method === "GET" && pathname === "/api/state") {
       const tf = parsedUrl.searchParams.get("tf") || "1";
-      const sess = getSessionStatusWib();
-      const mt5Connected = Date.now() - lastMt5HeartbeatAt < 12000;
-      const isLiveFeedActive = mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 15000);
-      return sendJson(res, 200, {
-        ok: true,
-        tf,
-        mt5Connected,
-        liveFeedActive: isLiveFeedActive,
-        liveFeedSource,
-        livePrice: state.livePrice,
-        marketCondition: {
-          bias: state.aiEvaluation?.side === "SELL" ? "M1 Bearish / Sell" : "M1 Bullish / Buy",
-          session: sess.label,
-          newsStatus: state.newsConfig?.enabled ? "GUARD ON" : "NONE",
-        },
-        bars: state.bars,
-        state,
-      });
+      const targetEnv = resolveRequestEnv(req, parsedUrl);
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, tf));
     }
 
     if (req.method === "GET" && pathname === "/api/logs") {
@@ -994,8 +1209,12 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/settings") {
       const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      state.activeEnv = targetEnv;
+      const acc = getAccount(targetEnv);
+
       if (body.riskConfig) {
-        state.riskConfig = { ...state.riskConfig, ...body.riskConfig };
+        acc.riskConfig = { ...acc.riskConfig, ...body.riskConfig };
       }
       if (body.sessionConfig) {
         state.sessionConfig = { ...state.sessionConfig, ...body.sessionConfig };
@@ -1003,94 +1222,113 @@ const server = http.createServer(async (req, res) => {
       if (body.newsConfig) {
         state.newsConfig = { ...state.newsConfig, ...body.newsConfig };
       }
+      if (typeof body.syncBalanceFromBroker === "boolean") {
+        acc.syncBalanceFromBroker = body.syncBalanceFromBroker;
+        acc.brokerAccount.syncBalanceFromBroker = body.syncBalanceFromBroker;
+      }
       if (body.initialBalance !== undefined && !Number.isNaN(Number(body.initialBalance))) {
         const nextInit = Math.max(1, Number(body.initialBalance));
-        state.initialBalance = nextInit;
-        const totalClosedUsd = (state.journal || [])
+        acc.initialBalance = nextInit;
+        const totalClosedUsd = (acc.journal || [])
           .filter((j) => j.side !== "SKIP")
-          .reduce((acc, j) => acc + Number(j.profitUsd || 0), 0);
-        if (body.rebaseBalanceToInitial || Math.abs(state.balance - nextInit) > nextInit * 20) {
-          state.balance = Number((nextInit + totalClosedUsd).toFixed(2));
+          .reduce((sum, j) => sum + Number(j.profitUsd || 0), 0);
+        if (body.rebaseBalanceToInitial || acc.syncBalanceFromBroker === false || Math.abs(acc.balance - nextInit) > nextInit * 20) {
+          acc.balance = Number((nextInit + totalClosedUsd).toFixed(2));
         }
       }
       if (body.currentSpreadPips !== undefined && !Number.isNaN(Number(body.currentSpreadPips))) {
-        state.currentSpreadPips = Number(body.currentSpreadPips);
+        acc.currentSpreadPips = Number(body.currentSpreadPips);
       }
+
       saveStateToDisk();
-      writeVpsLog("INFO", "SETTINGS", "Konfigurasi risk/modal/sesi/spread diperbarui", {
-        initialBalance: state.initialBalance,
-        balance: state.balance,
-        tpUsd: state.riskConfig.quickCloseUsd,
-        slPips: state.riskConfig.slPipsDefault,
+      writeVpsLog("INFO", "SETTINGS", `[${targetEnv.toUpperCase()}] Konfigurasi disimpan`, {
+        syncBalanceFromBroker: acc.syncBalanceFromBroker,
+        initialBalance: acc.initialBalance,
+        balance: acc.balance,
+        tpUsd: acc.riskConfig.quickCloseUsd,
+        slPips: acc.riskConfig.slPipsDefault,
       });
-      return sendJson(res, 200, { ok: true, state });
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "1"));
     }
 
     if (req.method === "POST" && pathname === "/api/mode") {
       const body = await readJsonBody(req);
-      if (typeof body.isAutoExec === "boolean") state.isAutoExec = body.isAutoExec;
-      if (typeof body.isPaused === "boolean") state.isPaused = body.isPaused;
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+
+      if (typeof body.isAutoExec === "boolean") acc.isAutoExec = body.isAutoExec;
+      if (typeof body.isPaused === "boolean") acc.isPaused = body.isPaused;
       saveStateToDisk();
-      writeVpsLog("INFO", "MODE", "Mode eksekusi diubah", {
-        isAutoExec: state.isAutoExec,
-        isPaused: state.isPaused,
+      writeVpsLog("INFO", "MODE", `[${targetEnv.toUpperCase()}] Mode eksekusi diubah`, {
+        isAutoExec: acc.isAutoExec,
+        isPaused: acc.isPaused,
       });
-      return sendJson(res, 200, { ok: true, state });
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "1"));
     }
 
     if (req.method === "POST" && pathname === "/api/trade/manual") {
       const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
       const action = String(body.action || "BUY").toUpperCase();
       const tfLabel = String(body.timeframe || "M1").toUpperCase();
-      const result = openSignalPositions(action, tfLabel, null, null, "MANUAL");
+      const result = await openSignalPositions(targetEnv, action, tfLabel, null, null, "MANUAL");
       if (!result.ok) {
-        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", state });
+        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", ...buildStateResponsePayload(targetEnv, "1") });
       }
-      return sendJson(res, 200, { ok: true, opened: result.opened, state });
+      return sendJson(res, 200, { ok: true, opened: result.opened, ...buildStateResponsePayload(targetEnv, "1") });
     }
 
     if (req.method === "POST" && pathname === "/api/trade/close") {
       const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
       const targetId = body.id;
       const currentPrice = Number(state.livePrice || 3630.4);
 
       if (targetId === "ALL") {
-        for (const pos of state.openPositions) {
-          const { pips, floatingUsd } = calcFloatingMetrics(pos, currentPrice);
-          closeSinglePositionToJournal(pos, currentPrice, pips, floatingUsd, "MANUAL_CLOSE_ALL");
+        for (const pos of acc.openPositions) {
+          const { pips, floatingUsd } = calcFloatingMetrics(acc, pos, currentPrice);
+          closeSinglePositionToJournal(acc, pos, currentPrice, pips, floatingUsd, "MANUAL_CLOSE_ALL");
         }
-        state.openPositions = [];
+        acc.openPositions = [];
       } else {
-        const idx = state.openPositions.findIndex((p) => p.id === targetId);
+        const idx = acc.openPositions.findIndex((p) => p.id === targetId);
         if (idx === -1) {
-          return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", state });
+          return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", ...buildStateResponsePayload(targetEnv, "1") });
         }
-        const [pos] = state.openPositions.splice(idx, 1);
-        const { pips, floatingUsd } = calcFloatingMetrics(pos, currentPrice);
-        closeSinglePositionToJournal(pos, currentPrice, pips, floatingUsd, "MANUAL_CLOSE");
+        const [pos] = acc.openPositions.splice(idx, 1);
+        const { pips, floatingUsd } = calcFloatingMetrics(acc, pos, currentPrice);
+        closeSinglePositionToJournal(acc, pos, currentPrice, pips, floatingUsd, "MANUAL_CLOSE");
       }
 
       saveStateToDisk();
-      return sendJson(res, 200, { ok: true, state });
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "1"));
     }
 
     if (req.method === "POST" && pathname === "/api/journal/reset") {
-      const initBal = Number(state.initialBalance || DEFAULT_STATE.initialBalance);
-      state.journal = [];
-      state.openPositions = [];
-      state.balance = initBal;
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      const initBal = Number(acc.initialBalance || 100);
+      acc.journal = [];
+      acc.openPositions = [];
+      acc.balance = initBal;
+      acc.equity = initBal;
       saveStateToDisk();
-      writeVpsLog("WARN", "JOURNAL_RESET", "Jurnal dan posisi aktif direset ke modal awal", { balance: initBal });
-      return sendJson(res, 200, { ok: true, message: "Jurnal dan posisi berhasil direset", state });
+      writeVpsLog("WARN", "JOURNAL_RESET", `[${targetEnv.toUpperCase()}] Jurnal dan posisi aktif direset`, { balance: initBal });
+      return sendJson(res, 200, { ok: true, message: "Jurnal dan posisi berhasil direset", ...buildStateResponsePayload(targetEnv, "1") });
     }
 
     if (req.method === "POST" && pathname === "/api/import-backtest") {
       const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
       const trades = Array.isArray(body.trades) ? body.trades : [];
       const replaceExisting = Boolean(body.replaceExisting);
 
       const normalized = trades.map((t, idx) => ({
-        id: t.id || `bt_${Date.now()}_${idx}`,
+        id: t.id || `bt_${targetEnv}_${Date.now()}_${idx}`,
+        env: targetEnv,
         pair: t.pair || "XAU/USD",
         timeframe: String(t.timeframe || "M1").toUpperCase(),
         side: String(t.side || "BUY").toUpperCase(),
@@ -1106,22 +1344,40 @@ const server = http.createServer(async (req, res) => {
         time: t.time || getNowTimeWib(),
       }));
 
-      state.journal = replaceExisting ? normalized : [...normalized, ...state.journal];
+      acc.journal = replaceExisting ? normalized : [...normalized, ...acc.journal];
       saveStateToDisk();
-      writeVpsLog("INFO", "IMPORT_BT", `Mengimpor ${normalized.length} data backtest`, { replaceExisting });
-      return sendJson(res, 200, { ok: true, importedCount: normalized.length, state });
+      writeVpsLog("INFO", "IMPORT_BT", `[${targetEnv.toUpperCase()}] Mengimpor ${normalized.length} data backtest`, { replaceExisting });
+      return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(targetEnv, "1") });
     }
 
     if (req.method === "POST" && (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick")) {
       const body = await readJsonBody(req);
-      lastMt5HeartbeatAt = Date.now();
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      lastMt5HeartbeatAt[targetEnv] = Date.now();
+
       if (body.spreadPips !== undefined && !Number.isNaN(Number(body.spreadPips))) {
-        state.currentSpreadPips = Number(body.spreadPips);
+        acc.currentSpreadPips = Number(body.spreadPips);
+      }
+      if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
+        applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
       }
       if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
-        applyIncomingPrice(Number(body.price), "MT5_BRIDGE");
+        applyIncomingPrice(Number(body.price), `EXNESS_MT5_${targetEnv.toUpperCase()}`);
+      } else {
+        monitorAllAccountsPositions(Number(state.livePrice));
       }
-      return sendJson(res, 200, { ok: true, livePrice: state.livePrice, aiEvaluation: state.aiEvaluation });
+      saveStateToDisk();
+
+      return sendJson(res, 200, {
+        ok: true,
+        broker: "exness",
+        env: targetEnv,
+        balance: acc.balance,
+        equity: acc.equity,
+        livePrice: state.livePrice,
+        aiEvaluation: state.aiEvaluation,
+      });
     }
 
     return sendJson(res, 404, { ok: false, message: "Endpoint tidak ditemukan" });
@@ -1133,6 +1389,8 @@ const server = http.createServer(async (req, res) => {
 
 loadStateFromDisk();
 writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
+  broker: "exness",
+  executionMode: EXECUTION_MODE,
   feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
   minAiScore: MIN_AI_SCORE,
   logFile: LOG_FILE_PATH,

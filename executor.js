@@ -10,12 +10,16 @@ const metaapi = {
   name: "metaapi-live",
   async open(row, overrideSide = null) {
     const token = process.env.METAAPI_TOKEN;
-    const accountId = process.env.METAAPI_ACCOUNT_ID;
-    const volume = Number(process.env.LOT_SIZE || "0.01");
+    const accountId =
+      row?.env === "real"
+        ? process.env.METAAPI_ACCOUNT_ID_REAL || process.env.METAAPI_ACCOUNT_ID
+        : process.env.METAAPI_ACCOUNT_ID_DEMO || process.env.METAAPI_ACCOUNT_ID;
+    const volume = Number(row?.lot || process.env.LOT_SIZE || "0.01");
 
     if (!token || !accountId) {
       throw new Error("METAAPI_TOKEN atau METAAPI_ACCOUNT_ID belum diisi di .env");
     }
+
     const side = overrideSide || row.side;
     const actionType = side === "BUY" ? "ORDER_TYPE_BUY" : "ORDER_TYPE_SELL";
 
@@ -30,6 +34,7 @@ const metaapi = {
     }
 
     const symbol = process.env.BROKER_SYMBOL || row.pair;
+
     const url = `https://mt-client-api-v1.agiliumtrade.agiliumtrade.ai/users/current/accounts/${accountId}/trade`;
     const payload = {
       actionType,
@@ -37,7 +42,7 @@ const metaapi = {
       volume,
       stopLoss: Number(sl.toFixed(2)),
       takeProfit: Number(tp.toFixed(2)),
-      comment: `GeminiBot-${row.id.slice(-6)}`,
+      comment: `GeminiBot-${String(row.id || Date.now()).slice(-6)}`,
     };
 
     const res = await fetch(url, {

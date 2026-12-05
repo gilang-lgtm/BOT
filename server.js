@@ -11,7 +11,52 @@ const PORT = Number(process.env.PORT || 3000);
 const TERMINAL_EMAIL = String(process.env.TERMINAL_EMAIL || "jessicantik@gmail.com").trim().toLowerCase();
 const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicantik");
 const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
-const STATE_FILE_PATH = process.env.STATE_FILE_PATH || path.join(__dirname, "data", "terminal-state.json");
+
+function resolveStateFilePath() {
+  if (process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
+    return String(process.env.STATE_FILE_PATH).trim();
+  }
+
+  const candidates = [
+    "/data/terminal-state.json",
+    "/data/data/terminal-state.json",
+    "/mnt/data/terminal-state.json",
+    path.join(__dirname, "data", "terminal-state.json"),
+  ];
+
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+        return p;
+      }
+    } catch {}
+  }
+
+  // Cari file .json di dalam /data jika nama filenya sedikit berbeda
+  for (const mountDir of ["/data", "/mnt/data"]) {
+    try {
+      if (fs.existsSync(mountDir) && fs.statSync(mountDir).isDirectory()) {
+        const entries = fs.readdirSync(mountDir, { withFileTypes: true });
+        const jsonFiles = entries
+          .filter((e) => e.isFile() && e.name.endsWith(".json") && !e.name.endsWith(".tmp"))
+          .map((e) => {
+            const full = path.join(mountDir, e.name);
+            return { full, mtime: fs.statSync(full).mtimeMs };
+          })
+          .sort((a, b) => b.mtime - a.mtime);
+
+        if (jsonFiles.length > 0) {
+          return jsonFiles[0].full;
+        }
+        return path.join(mountDir, "terminal-state.json");
+      }
+    } catch {}
+  }
+
+  return path.join(__dirname, "data", "terminal-state.json");
+}
+
+const STATE_FILE_PATH = resolveStateFilePath();
 const LOG_FILE_PATH = process.env.LOG_FILE_PATH || path.join(path.dirname(STATE_FILE_PATH), "terminal-events.log");
 const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
 
@@ -26,8 +71,8 @@ const SYMBOL_SPECS = {
     brokerSymbol: process.env.BROKER_SYMBOL_XAU || process.env.BROKER_SYMBOL || "XAUUSDc",
     finnhubSymbol: "OANDA:XAU_USD",
     defaultPrice: 3630.4,
-    pipsPerPoint: 10,       // 0.10 poin = 1 pip
-    usdPerPointPerLot: 100, // 1.00 poin pada 1.00 lot = $100 (0.01 lot = $1/poin)
+    pipsPerPoint: 10,
+    usdPerPointPerLot: 100,
     defaultSpreadPips: 1.8,
     defaultSlPips: 10.0,
     defaultQuickClosePips: 5.0,
@@ -45,11 +90,11 @@ const SYMBOL_SPECS = {
     brokerSymbol: process.env.BROKER_SYMBOL_BTC || "BTCUSDc",
     finnhubSymbol: "BINANCE:BTCUSDT",
     defaultPrice: 96500.0,
-    pipsPerPoint: 1,        // 1.00 poin ($1) = 1 pip
-    usdPerPointPerLot: 1,   // 1.00 poin ($1) pada 1.00 lot = $1 (0.01 lot = $0.01/poin)
+    pipsPerPoint: 1,
+    usdPerPointPerLot: 1,
     defaultSpreadPips: 18.0,
-    defaultSlPips: 150.0,   // 150 poin ($150) -> 0.01 lot = $1.50 SL
-    defaultQuickClosePips: 50.0, // 50 poin ($50) -> 0.01 lot = $0.50 TP cepat
+    defaultSlPips: 150.0,
+    defaultQuickClosePips: 50.0,
     maxSpreadPips: 45.0,
     emaGapThreshold: 12.0,
     emaPullbackTol: 25.0,
@@ -409,41 +454,137 @@ function saveStateToDisk() {
   }
 }
 
+function normalizeLegacyTradeItem(item, fallbackEnv = "demo", fallbackSymbol = "XAU/USD", idx = 0) {
+  if (!item || typeof item !== "object") return null;
+  const rawDate = String(item.date || item.closedDate || item.createdAt || "").trim();
+  const isoMatch = rawDate.match(/(\d{4}-\d{2}-\d{2})/);
+  const dateStr = isoMatch ? isoMatch[1] : getTodayIsoWib();
+  const timeMatch = rawDate.match(/(\d{2}:\d{2})/);
+  const timeStr = String(item.time || (timeMatch ? timeMatch[1] : getNowTimeWib())).slice(0, 5);
+  const sym = normalizeSymbol(item.pair || item.symbol || fallbackSymbol);
+
+  return {
+    id: String(item.id || item.ticket || `hist_${fallbackEnv}_${Date.now()}_${idx}`),
+    env: normalizeEnv(item.env || fallbackEnv),
+    pair: sym,
+    leg: item.leg || "Single",
+    timeframe: String(item.timeframe || item.tf || "M1").toUpperCase(),
+    side: String(item.side || item.action || item.type || "BUY").toUpperCase(),
+    lot: Number(item.lot ?? item.volume ?? 0.01),
+    entry: Number(item.entry ?? item.openPrice ?? item.price ?? getSymbolSpec(sym).defaultPrice),
+    closePrice: Number(item.closePrice ?? item.exitPrice ?? item.entry ?? getSymbolSpec(sym).defaultPrice),
+    slPips: Number(item.slPips ?? 10),
+    tpPips: Number(item.tpPips ?? 15),
+    pips: Number(item.pips ?? 0),
+    score: Number(item.score ?? item.aiScore ?? 75),
+    r: Number(item.r ?? item.rr ?? 0),
+    profitUsd: Number(item.profitUsd ?? item.profit ?? item.pnl ?? 0),
+    closeReason: item.closeReason || item.status || "HISTORY",
+    date: dateStr,
+    time: timeStr,
+  };
+}
+
+function extractLegacyJournalAndPositions(parsed) {
+  const root = parsed && typeof parsed.state === "object" && parsed.state !== null ? parsed.state : parsed;
+  const legacyTradeSources = [
+    root?.journal,
+    root?.trades,
+    root?.history,
+    root?.closedTrades,
+    parsed?.journal,
+    parsed?.trades,
+    parsed?.history,
+    parsed?.data?.journal,
+  ].filter(Array.isArray);
+
+  const legacyJournal = [];
+  for (const arr of legacyTradeSources) {
+    arr.forEach((item, idx) => {
+      const norm = normalizeLegacyTradeItem(item, "demo", "XAU/USD", idx);
+      if (norm) legacyJournal.push(norm);
+    });
+  }
+
+  const legacyOpenPosSources = [
+    root?.openPositions,
+    root?.positions,
+    parsed?.openPositions,
+    parsed?.positions,
+  ].filter(Array.isArray);
+
+  const legacyOpenPositions = legacyOpenPosSources.length > 0 ? legacyOpenPosSources[0] : [];
+
+  return { legacyJournal, legacyOpenPositions, root };
+}
+
 function loadStateFromDisk() {
   try {
     if (fs.existsSync(STATE_FILE_PATH)) {
       const raw = fs.readFileSync(STATE_FILE_PATH, "utf8");
       const parsed = JSON.parse(raw);
+      const { legacyJournal, legacyOpenPositions, root } = extractLegacyJournalAndPositions(parsed);
+
+      const baseObj = root && typeof root === "object" ? root : parsed;
+      const detectedSym = normalizeSymbol(
+        baseObj.activeSymbol || baseObj.symbol || parsed.activeSymbol || parsed.symbol || "BTC/USD"
+      );
+      const detectedEnv = normalizeEnv(
+        baseObj.activeEnv || baseObj.brokerEnv || parsed.activeEnv || parsed.brokerEnv || "demo"
+      );
 
       state = {
         ...JSON.parse(JSON.stringify(DEFAULT_STATE)),
-        ...parsed,
-        activeEnv: normalizeEnv(parsed.activeEnv || parsed.brokerEnv || "demo"),
-        activeSymbol: normalizeSymbol(parsed.activeSymbol || "BTC/USD"),
+        ...baseObj,
+        activeEnv: detectedEnv,
+        activeSymbol: detectedSym,
         prices: {
           ...DEFAULT_STATE.prices,
-          ...(parsed.prices || {}),
+          ...(baseObj.prices || parsed.prices || {}),
         },
         barsBySymbol: {
-          "XAU/USD": parsed.barsBySymbol?.["XAU/USD"] || parsed.bars || DEFAULT_STATE.barsBySymbol["XAU/USD"],
-          "BTC/USD": parsed.barsBySymbol?.["BTC/USD"] || DEFAULT_STATE.barsBySymbol["BTC/USD"],
+          "XAU/USD": baseObj.barsBySymbol?.["XAU/USD"] || baseObj.bars || DEFAULT_STATE.barsBySymbol["XAU/USD"],
+          "BTC/USD": baseObj.barsBySymbol?.["BTC/USD"] || DEFAULT_STATE.barsBySymbol["BTC/USD"],
         },
         evalBySymbol: {
-          "XAU/USD": parsed.evalBySymbol?.["XAU/USD"] || DEFAULT_STATE.evalBySymbol["XAU/USD"],
-          "BTC/USD": parsed.evalBySymbol?.["BTC/USD"] || DEFAULT_STATE.evalBySymbol["BTC/USD"],
+          "XAU/USD": baseObj.evalBySymbol?.["XAU/USD"] || DEFAULT_STATE.evalBySymbol["XAU/USD"],
+          "BTC/USD": baseObj.evalBySymbol?.["BTC/USD"] || DEFAULT_STATE.evalBySymbol["BTC/USD"],
         },
         sessionConfig: {
           ...DEFAULT_STATE.sessionConfig,
-          ...(parsed.sessionConfig || {}),
+          ...(baseObj.sessionConfig || parsed.sessionConfig || {}),
         },
         newsConfig: {
           ...DEFAULT_STATE.newsConfig,
-          ...(parsed.newsConfig || {}),
+          ...(baseObj.newsConfig || parsed.newsConfig || {}),
         },
       };
 
       getAccount("demo");
       getAccount("real");
+
+      // Pulihkan jurnal & posisi lama jika accounts[env].journal kosong
+      if (legacyJournal.length > 0) {
+        const targetAcc = getAccount(detectedEnv);
+        if (!Array.isArray(targetAcc.journal) || targetAcc.journal.length === 0) {
+          targetAcc.journal = legacyJournal;
+        }
+        if (baseObj.balance !== undefined && !Number.isNaN(Number(baseObj.balance))) {
+          targetAcc.balance = Number(baseObj.balance);
+          targetAcc.equity = Number(baseObj.equity ?? baseObj.balance);
+        }
+        if (baseObj.initialBalance !== undefined && !Number.isNaN(Number(baseObj.initialBalance))) {
+          targetAcc.initialBalance = Number(baseObj.initialBalance);
+        }
+      }
+
+      if (legacyOpenPositions.length > 0) {
+        const targetAcc = getAccount(detectedEnv);
+        if (!Array.isArray(targetAcc.openPositions) || targetAcc.openPositions.length === 0) {
+          targetAcc.openPositions = legacyOpenPositions;
+        }
+      }
+
       getSymbolBars("XAU/USD");
       getSymbolBars("BTC/USD");
 
@@ -451,6 +592,8 @@ function loadStateFromDisk() {
         path: STATE_FILE_PATH,
         activeSymbol: state.activeSymbol,
         activeEnv: state.activeEnv,
+        demoJournalCount: state.accounts.demo.journal.length,
+        realJournalCount: state.accounts.real.journal.length,
         demoBalance: state.accounts.demo.balance,
         realBalance: state.accounts.real.balance,
       });
@@ -459,7 +602,10 @@ function loadStateFromDisk() {
       writeVpsLog("INFO", "STATE_DISK", "File state baru dibuat dengan konfigurasi default", { path: STATE_FILE_PATH });
     }
   } catch (err) {
-    writeVpsLog("ERROR", "STATE_DISK", "Gagal memuat state dari disk, memakai default", { error: err.message });
+    writeVpsLog("ERROR", "STATE_DISK", "Gagal memuat state dari disk, memakai default", {
+      path: STATE_FILE_PATH,
+      error: err.message,
+    });
   }
 }
 
@@ -1074,7 +1220,6 @@ function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS", symbol = "BT
   monitorAllAccountsPositions();
 }
 
-/* ================= TWELVE DATA REALTIME WEBSOCKET + REST BACKUP ================= */
 function connectTwelveDataWebSocket() {
   if (!LIVE_PRICE_API_KEY || isShuttingDown) return;
   if (typeof globalThis.WebSocket !== "function") {
@@ -1617,6 +1762,7 @@ const server = http.createServer(async (req, res) => {
 loadStateFromDisk();
 writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
   broker: "exness",
+  stateFile: STATE_FILE_PATH,
   activeSymbol: state.activeSymbol,
   executionMode: EXECUTION_MODE,
   feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),

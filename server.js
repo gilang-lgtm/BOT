@@ -19,7 +19,57 @@ const LIVE_PRICE_API_KEY = String(process.env.LIVE_PRICE_API_KEY || "").trim();
 const LIVE_PRICE_PROVIDER = String(process.env.LIVE_PRICE_PROVIDER || "twelvedata").trim().toLowerCase();
 const LIVE_POLL_INTERVAL_MS = Math.max(2500, Number(process.env.LIVE_POLL_INTERVAL_MS || 4000));
 const EXECUTION_MODE = String(process.env.EXECUTION_MODE || process.env.EXECUTION || "paper").trim().toLowerCase();
-const BROKER_SYMBOL = String(process.env.BROKER_SYMBOL || "XAU/USD").trim();
+
+const SYMBOL_SPECS = {
+  "XAU/USD": {
+    symbol: "XAU/USD",
+    brokerSymbol: process.env.BROKER_SYMBOL_XAU || process.env.BROKER_SYMBOL || "XAUUSDc",
+    finnhubSymbol: "OANDA:XAU_USD",
+    defaultPrice: 3630.4,
+    pipsPerPoint: 10,       // 0.10 poin = 1 pip
+    usdPerPointPerLot: 100, // 1.00 poin pada 1.00 lot = $100 (0.01 lot = $1/poin)
+    defaultSpreadPips: 1.8,
+    defaultSlPips: 10.0,
+    defaultQuickClosePips: 5.0,
+    maxSpreadPips: 3.5,
+    emaGapThreshold: 0.06,
+    emaPullbackTol: 0.15,
+    swingNearTol: 0.15,
+    minBodySize: 0.15,
+    minWickSize: 0.25,
+    simDrift: 1.1,
+    simStep: 0.08,
+  },
+  "BTC/USD": {
+    symbol: "BTC/USD",
+    brokerSymbol: process.env.BROKER_SYMBOL_BTC || "BTCUSDc",
+    finnhubSymbol: "BINANCE:BTCUSDT",
+    defaultPrice: 96500.0,
+    pipsPerPoint: 1,        // 1.00 poin ($1) = 1 pip
+    usdPerPointPerLot: 1,   // 1.00 poin ($1) pada 1.00 lot = $1 (0.01 lot = $0.01/poin)
+    defaultSpreadPips: 18.0,
+    defaultSlPips: 150.0,   // 150 poin ($150) -> 0.01 lot = $1.50 SL
+    defaultQuickClosePips: 50.0, // 50 poin ($50) -> 0.01 lot = $0.50 TP cepat
+    maxSpreadPips: 45.0,
+    emaGapThreshold: 12.0,
+    emaPullbackTol: 25.0,
+    swingNearTol: 25.0,
+    minBodySize: 18.0,
+    minWickSize: 25.0,
+    simDrift: 45.0,
+    simStep: 14.0,
+  },
+};
+
+function normalizeSymbol(rawSymbol) {
+  const val = String(rawSymbol || "").trim().toUpperCase().replace(/[^A-Z0-9/]/g, "");
+  if (val.includes("BTC")) return "BTC/USD";
+  return "XAU/USD";
+}
+
+function getSymbolSpec(symbol) {
+  return SYMBOL_SPECS[normalizeSymbol(symbol)];
+}
 
 function normalizeEnv(rawEnv) {
   const val = String(rawEnv || "").trim().toLowerCase();
@@ -77,7 +127,9 @@ function writeVpsLog(level, category, message, meta = null) {
   }
 }
 
-function createInitialBars(basePrice = 3630.0, count = 80) {
+function createInitialBars(symbol = "BTC/USD", basePriceOverride = null, count = 80) {
+  const spec = getSymbolSpec(symbol);
+  const basePrice = Number(basePriceOverride || spec.defaultPrice);
   const nowSec = Math.floor(Date.now() / 1000);
   const currentMinuteSec = Math.floor(nowSec / 60) * 60;
   const bars = [];
@@ -85,22 +137,23 @@ function createInitialBars(basePrice = 3630.0, count = 80) {
 
   for (let i = count - 1; i >= 0; i--) {
     const time = currentMinuteSec - i * 60;
-    const drift = (Math.sin(i * 0.35) * 1.1) + ((Math.cos(i * 0.17) - 0.35) * 0.6);
+    const drift = (Math.sin(i * 0.35) * spec.simDrift) + ((Math.cos(i * 0.17) - 0.35) * (spec.simDrift * 0.55));
+    const wickPad = spec.simDrift * 0.32;
     const open = Number(price.toFixed(2));
     const close = Number((open + drift).toFixed(2));
-    const high = Number((Math.max(open, close) + 0.35 + (i % 3) * 0.15).toFixed(2));
-    const low = Number((Math.min(open, close) - 0.35 - ((i + 1) % 3) * 0.15).toFixed(2));
+    const high = Number((Math.max(open, close) + wickPad + (i % 3) * (wickPad * 0.4)).toFixed(2));
+    const low = Number((Math.min(open, close) - wickPad - ((i + 1) % 3) * (wickPad * 0.4)).toFixed(2));
     bars.push({ time, open, high, low, close });
     price = close;
   }
   return bars;
 }
 
-function ensureBarsCurrentTime(bars, fallbackPrice) {
+function ensureBarsCurrentTime(symbol, bars, fallbackPrice) {
   const nowSec = Math.floor(Date.now() / 1000);
   const lastBar = Array.isArray(bars) && bars.length > 0 ? bars[bars.length - 1] : null;
   if (!lastBar || Math.abs(nowSec - Number(lastBar.time || 0)) > 900) {
-    return createInitialBars(Number(fallbackPrice || 3630.4), 80);
+    return createInitialBars(symbol, fallbackPrice, 80);
   }
   return bars;
 }
@@ -112,10 +165,10 @@ const DEFAULT_RISK_CONFIG = {
   maxLot: 0.5,
   entriesPerSignal: 2,
   quickCloseEnabled: true,
-  quickClosePips: 5.0,
+  quickClosePips: 50.0,
   quickCloseUsd: 0.5,
-  slPipsDefault: 10.0,
-  maxLossUsdPerPos: 1.0,
+  slPipsDefault: 150.0,
+  maxLossUsdPerPos: 1.5,
   rrTarget: 1.5,
   slBufferAtr: 0.15,
   ddGuardEnabled: true,
@@ -138,7 +191,10 @@ function createDefaultAccountState(env = "demo", baseBalance = 100) {
     initialBalance: baseBalance,
     balance: baseBalance,
     equity: baseBalance,
-    currentSpreadPips: 1.8,
+    spreadBySymbol: {
+      "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultSpreadPips,
+      "BTC/USD": SYMBOL_SPECS["BTC/USD"].defaultSpreadPips,
+    },
     brokerAccount: {
       broker: "exness",
       env,
@@ -154,10 +210,43 @@ function createDefaultAccountState(env = "demo", baseBalance = 100) {
   };
 }
 
+function createDefaultEvaluation(symbol = "BTC/USD", priceOverride = null) {
+  const spec = getSymbolSpec(symbol);
+  const p = Number(priceOverride || spec.defaultPrice);
+  return {
+    symbol: spec.symbol,
+    timeframe: "M1",
+    score: 65,
+    decision: "VALID",
+    setupType: "M1 CANDLE + STRUCTURE",
+    side: "BUY",
+    price: p,
+    trend: "M1 Bullish",
+    sweep: "Candle Verified",
+    reasons: [
+      `+ Analisa detail candle & struktur M1 (${spec.symbol})`,
+      `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
+      "+ Multi-Simbol XAU/USD & BTC/USD aktif",
+    ],
+  };
+}
+
 const DEFAULT_STATE = {
   broker: "exness",
   activeEnv: "demo",
-  livePrice: 3630.4,
+  activeSymbol: "BTC/USD",
+  prices: {
+    "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultPrice,
+    "BTC/USD": SYMBOL_SPECS["BTC/USD"].defaultPrice,
+  },
+  barsBySymbol: {
+    "XAU/USD": createInitialBars("XAU/USD", SYMBOL_SPECS["XAU/USD"].defaultPrice, 80),
+    "BTC/USD": createInitialBars("BTC/USD", SYMBOL_SPECS["BTC/USD"].defaultPrice, 80),
+  },
+  evalBySymbol: {
+    "XAU/USD": createDefaultEvaluation("XAU/USD"),
+    "BTC/USD": createDefaultEvaluation("BTC/USD"),
+  },
   sessionConfig: {
     enabled: false,
     asia: true,
@@ -166,7 +255,7 @@ const DEFAULT_STATE = {
     customStartWib: "00:00",
     customEndWib: "23:59",
     spreadGuardEnabled: true,
-    maxSpreadPips: 3.5,
+    maxSpreadPips: 45.0,
   },
   newsConfig: {
     enabled: false,
@@ -174,22 +263,6 @@ const DEFAULT_STATE = {
     afterMin: 30,
     events: [],
   },
-  aiEvaluation: {
-    timeframe: "M1",
-    score: 65,
-    decision: "VALID",
-    setupType: "M1 CANDLE + STRUCTURE",
-    side: "BUY",
-    price: 3630.4,
-    trend: "M1 Bullish",
-    sweep: "Candle Verified",
-    reasons: [
-      "+ Analisa detail badan candle, wick penolakan, & swing high/low M1",
-      `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
-      "+ Exness Demo/Real Sync & Twelve Data Feed aktif",
-    ],
-  },
-  bars: createInitialBars(3630.4, 80),
   accounts: {
     demo: createDefaultAccountState("demo", 100),
     real: createDefaultAccountState("real", 100),
@@ -198,9 +271,9 @@ const DEFAULT_STATE = {
 
 let state = JSON.parse(JSON.stringify(DEFAULT_STATE));
 let lastMt5HeartbeatAt = { demo: 0, real: 0 };
-let lastExternalLiveAt = 0;
-let lastWsTickAt = 0;
-let liveFeedSource = "SIMULATION";
+let lastExternalLiveAt = { "XAU/USD": 0, "BTC/USD": 0 };
+let lastWsTickAt = { "XAU/USD": 0, "BTC/USD": 0 };
+let liveFeedSourceBySymbol = { "XAU/USD": "SIMULATION", "BTC/USD": "SIMULATION" };
 
 let tdWs = null;
 let tdPingTimer = null;
@@ -222,6 +295,12 @@ function getAccount(env) {
   acc.env = targetEnv;
   acc.broker = "exness";
   acc.riskConfig = { ...DEFAULT_RISK_CONFIG, ...(acc.riskConfig || {}) };
+  if (!acc.spreadBySymbol || typeof acc.spreadBySymbol !== "object") {
+    acc.spreadBySymbol = {
+      "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultSpreadPips,
+      "BTC/USD": SYMBOL_SPECS["BTC/USD"].defaultSpreadPips,
+    };
+  }
   if (!acc.brokerAccount || typeof acc.brokerAccount !== "object") {
     acc.brokerAccount = {
       broker: "exness",
@@ -235,6 +314,39 @@ function getAccount(env) {
   if (!Array.isArray(acc.openPositions)) acc.openPositions = [];
   if (!Array.isArray(acc.journal)) acc.journal = [];
   return acc;
+}
+
+function getCurrentPrice(symbol) {
+  const sym = normalizeSymbol(symbol);
+  const spec = getSymbolSpec(sym);
+  if (!state.prices || typeof state.prices !== "object") {
+    state.prices = {
+      "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultPrice,
+      "BTC/USD": SYMBOL_SPECS["BTC/USD"].defaultPrice,
+    };
+  }
+  const p = Number(state.prices[sym]);
+  return Number.isFinite(p) && p > 0 ? p : spec.defaultPrice;
+}
+
+function getSymbolBars(symbol) {
+  const sym = normalizeSymbol(symbol);
+  if (!state.barsBySymbol || typeof state.barsBySymbol !== "object") {
+    state.barsBySymbol = {};
+  }
+  state.barsBySymbol[sym] = ensureBarsCurrentTime(sym, state.barsBySymbol[sym], getCurrentPrice(sym));
+  return state.barsBySymbol[sym];
+}
+
+function getSymbolEval(symbol) {
+  const sym = normalizeSymbol(symbol);
+  if (!state.evalBySymbol || typeof state.evalBySymbol !== "object") {
+    state.evalBySymbol = {};
+  }
+  if (!state.evalBySymbol[sym]) {
+    state.evalBySymbol[sym] = createDefaultEvaluation(sym, getCurrentPrice(sym));
+  }
+  return state.evalBySymbol[sym];
 }
 
 function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
@@ -264,6 +376,25 @@ function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
   }
 }
 
+function switchActiveSymbol(nextSymbol, applyRecommendedRisk = true) {
+  const sym = normalizeSymbol(nextSymbol);
+  const spec = getSymbolSpec(sym);
+  state.activeSymbol = sym;
+
+  if (applyRecommendedRisk) {
+    for (const envName of ["demo", "real"]) {
+      const acc = getAccount(envName);
+      acc.riskConfig.slPipsDefault = spec.defaultSlPips;
+      acc.riskConfig.quickClosePips = spec.defaultQuickClosePips;
+    }
+    state.sessionConfig.maxSpreadPips = spec.maxSpreadPips;
+  }
+
+  getSymbolBars(sym);
+  getSymbolEval(sym);
+  return sym;
+}
+
 function saveStateToDisk() {
   try {
     const dir = path.dirname(STATE_FILE_PATH);
@@ -284,19 +415,23 @@ function loadStateFromDisk() {
       const raw = fs.readFileSync(STATE_FILE_PATH, "utf8");
       const parsed = JSON.parse(raw);
 
-      const legacyDemo = createDefaultAccountState("demo", Number(parsed.initialBalance ?? parsed.balance ?? 100));
-      if (parsed.riskConfig) legacyDemo.riskConfig = { ...DEFAULT_RISK_CONFIG, ...parsed.riskConfig };
-      if (Number.isFinite(Number(parsed.balance))) legacyDemo.balance = Number(parsed.balance);
-      if (Number.isFinite(Number(parsed.initialBalance))) legacyDemo.initialBalance = Number(parsed.initialBalance);
-      if (Number.isFinite(Number(parsed.currentSpreadPips))) legacyDemo.currentSpreadPips = Number(parsed.currentSpreadPips);
-      if (Array.isArray(parsed.openPositions)) legacyDemo.openPositions = parsed.openPositions;
-      if (Array.isArray(parsed.journal)) legacyDemo.journal = parsed.journal;
-      if (parsed.lastAutoSignalAt) legacyDemo.lastAutoSignalAt = Number(parsed.lastAutoSignalAt);
-
       state = {
         ...JSON.parse(JSON.stringify(DEFAULT_STATE)),
         ...parsed,
         activeEnv: normalizeEnv(parsed.activeEnv || parsed.brokerEnv || "demo"),
+        activeSymbol: normalizeSymbol(parsed.activeSymbol || "BTC/USD"),
+        prices: {
+          ...DEFAULT_STATE.prices,
+          ...(parsed.prices || {}),
+        },
+        barsBySymbol: {
+          "XAU/USD": parsed.barsBySymbol?.["XAU/USD"] || parsed.bars || DEFAULT_STATE.barsBySymbol["XAU/USD"],
+          "BTC/USD": parsed.barsBySymbol?.["BTC/USD"] || DEFAULT_STATE.barsBySymbol["BTC/USD"],
+        },
+        evalBySymbol: {
+          "XAU/USD": parsed.evalBySymbol?.["XAU/USD"] || DEFAULT_STATE.evalBySymbol["XAU/USD"],
+          "BTC/USD": parsed.evalBySymbol?.["BTC/USD"] || DEFAULT_STATE.evalBySymbol["BTC/USD"],
+        },
         sessionConfig: {
           ...DEFAULT_STATE.sessionConfig,
           ...(parsed.sessionConfig || {}),
@@ -305,24 +440,16 @@ function loadStateFromDisk() {
           ...DEFAULT_STATE.newsConfig,
           ...(parsed.newsConfig || {}),
         },
-        aiEvaluation: {
-          ...DEFAULT_STATE.aiEvaluation,
-          ...(parsed.aiEvaluation || {}),
-        },
-        accounts: {
-          demo: parsed.accounts?.demo ? { ...legacyDemo, ...parsed.accounts.demo } : legacyDemo,
-          real: parsed.accounts?.real
-            ? { ...createDefaultAccountState("real", 100), ...parsed.accounts.real }
-            : createDefaultAccountState("real", 100),
-        },
       };
 
       getAccount("demo");
       getAccount("real");
-      state.bars = ensureBarsCurrentTime(state.bars, state.livePrice);
+      getSymbolBars("XAU/USD");
+      getSymbolBars("BTC/USD");
 
       writeVpsLog("INFO", "STATE_DISK", "State berhasil dimuat dari disk", {
         path: STATE_FILE_PATH,
+        activeSymbol: state.activeSymbol,
         activeEnv: state.activeEnv,
         demoBalance: state.accounts.demo.balance,
         realBalance: state.accounts.real.balance,
@@ -346,7 +473,9 @@ function calcEma(values, period) {
   return ema;
 }
 
-function evaluateM1ScalpSetup(bars, currentPrice) {
+function evaluateM1ScalpSetup(symbol, bars, currentPrice) {
+  const sym = normalizeSymbol(symbol);
+  const spec = getSymbolSpec(sym);
   const safeBars = Array.isArray(bars) ? bars : [];
   const price = Number(currentPrice);
   const closes = safeBars.map((b) => Number(b.close));
@@ -393,58 +522,58 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
   let bearScore = 15;
   const reasons = [];
 
-  if (isBullCandle && bodyRatio >= 0.55 && bodySize >= 0.15) {
+  if (isBullCandle && bodyRatio >= 0.55 && bodySize >= spec.minBodySize) {
     bullScore += 22;
-    reasons.push(`+ Candle M1 close bullish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
-  } else if (isBearCandle && bodyRatio >= 0.55 && bodySize >= 0.15) {
+    reasons.push(`+ [${sym}] Candle M1 close bullish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
+  } else if (isBearCandle && bodyRatio >= 0.55 && bodySize >= spec.minBodySize) {
     bearScore += 22;
-    reasons.push(`+ Candle M1 close bearish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
+    reasons.push(`+ [${sym}] Candle M1 close bearish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
   } else {
-    reasons.push("- Candle M1 terakhir doji / body kecil (kurang dorongan)");
+    reasons.push(`- [${sym}] Candle M1 terakhir doji / body kecil (kurang dorongan)`);
   }
 
-  if (lowerWick > bodySize * 1.3 && lowerWick >= 0.25 && price >= cClose - 0.12) {
+  if (lowerWick > bodySize * 1.3 && lowerWick >= spec.minWickSize && price >= cClose - spec.emaPullbackTol) {
     bullScore += 18;
     reasons.push(`+ Rejection bawah kuat (${lowerWick.toFixed(2)} pts) menahan penurunan`);
   }
-  if (upperWick > bodySize * 1.3 && upperWick >= 0.25 && price <= cClose + 0.12) {
+  if (upperWick > bodySize * 1.3 && upperWick >= spec.minWickSize && price <= cClose + spec.emaPullbackTol) {
     bearScore += 18;
     reasons.push(`+ Rejection atas kuat (${upperWick.toFixed(2)} pts) menahan kenaikan`);
   }
 
-  if (ema9 > ema21 + 0.06 && price >= ema9 - 0.15) {
+  if (ema9 > ema21 + spec.emaGapThreshold && price >= ema9 - spec.emaPullbackTol) {
     bullScore += 20;
     reasons.push(`+ Tren naik M1 rapi (EMA9 ${ema9.toFixed(2)} > EMA21 ${ema21.toFixed(2)})`);
-  } else if (ema9 < ema21 - 0.06 && price <= ema9 + 0.15) {
+  } else if (ema9 < ema21 - spec.emaGapThreshold && price <= ema9 + spec.emaPullbackTol) {
     bearScore += 20;
     reasons.push(`+ Tren turun M1 rapi (EMA9 ${ema9.toFixed(2)} < EMA21 ${ema21.toFixed(2)})`);
   } else {
     reasons.push("- Harga jauh dari EMA9 atau EMA9/EMA21 saling silang");
   }
 
-  const nearSwingLow = price <= swingLow + 0.15;
-  const nearSwingHigh = price >= swingHigh - 0.15;
+  const nearSwingLow = price <= swingLow + spec.swingNearTol;
+  const nearSwingHigh = price >= swingHigh - spec.swingNearTol;
 
   if (nearSwingLow && liveMove <= 0) {
     bearScore -= 25;
     reasons.push(`- Harga dekat swing low ${swingLow.toFixed(2)} (rawan pantulan/SL SELL)`);
-  } else if (!nearSwingLow && isBearCandle && liveMove < 0.1) {
+  } else if (!nearSwingLow && isBearCandle && liveMove < spec.minBodySize * 0.5) {
     bearScore += 12;
   }
 
   if (nearSwingHigh && liveMove >= 0) {
     bullScore -= 25;
     reasons.push(`- Harga dekat swing high ${swingHigh.toFixed(2)} (rawan koreksi/SL BUY)`);
-  } else if (!nearSwingHigh && isBullCandle && liveMove > -0.1) {
+  } else if (!nearSwingHigh && isBullCandle && liveMove > -spec.minBodySize * 0.5) {
     bullScore += 12;
   }
 
-  if (isBearCandle && prevMove < -0.1 && liveMove < -0.05) {
+  if (isBearCandle && prevMove < -spec.minBodySize * 0.6 && liveMove < -spec.minBodySize * 0.3) {
     bullScore = Math.max(10, bullScore - 20);
-    reasons.push("- Tekanan turun beruntun aktif, BUY ditahan agar tidak melawan arus");
-  } else if (isBullCandle && prevMove > 0.1 && liveMove > 0.05) {
+    reasons.push("- Tekanan turun beruntun aktif, BUY ditahan");
+  } else if (isBullCandle && prevMove > spec.minBodySize * 0.6 && liveMove > spec.minBodySize * 0.3) {
     bearScore = Math.max(10, bearScore - 20);
-    reasons.push("- Tekanan naik beruntun aktif, SELL ditahan agar tidak melawan arus");
+    reasons.push("- Tekanan naik beruntun aktif, SELL ditahan");
   }
 
   const side = bearScore > bullScore ? "SELL" : "BUY";
@@ -453,6 +582,7 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
   const decision = score >= MIN_AI_SCORE ? "VALID" : "SKIP";
 
   return {
+    symbol: sym,
     timeframe: "M1",
     score,
     decision,
@@ -466,13 +596,16 @@ function evaluateM1ScalpSetup(bars, currentPrice) {
 }
 
 function calcFloatingMetrics(acc, pos, currentPrice) {
+  const sym = normalizeSymbol(pos.pair || state.activeSymbol);
+  const spec = getSymbolSpec(sym);
   const entry = Number(pos.entry);
   const lot = Number(pos.lot || 0.01);
   const diffPoints = pos.side === "BUY" ? currentPrice - entry : entry - currentPrice;
-  const pips = diffPoints * 10;
-  const floatingUsd = diffPoints * 100 * lot;
-  const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || 10));
-  const slUsd = Math.max(0.01, slPips * 0.1 * 100 * lot);
+  const pips = diffPoints * spec.pipsPerPoint;
+  const floatingUsd = diffPoints * spec.usdPerPointPerLot * lot;
+  const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || spec.defaultSlPips));
+  const slPoints = slPips / spec.pipsPerPoint;
+  const slUsd = Math.max(0.01, slPoints * spec.usdPerPointPerLot * lot);
   const floatingR = floatingUsd / slUsd;
   return { pips, floatingUsd, floatingR, slUsd };
 }
@@ -493,7 +626,11 @@ function getDailyStats(acc) {
   return { dailyR, dailyPct, consecLosses };
 }
 
-function getSessionStatusWib() {
+function getSessionStatusWib(symbol) {
+  const sym = normalizeSymbol(symbol);
+  if (sym === "BTC/USD") {
+    return { ok: true, label: "Crypto 24/7" };
+  }
   const cfg = state.sessionConfig;
   if (!cfg.enabled) return { ok: true, label: "24H Open" };
 
@@ -519,7 +656,8 @@ function getSessionStatusWib() {
   return { ok: false, label: `Closed (${wibTime} WIB)` };
 }
 
-function checkGuards(acc) {
+function checkGuards(acc, symbol) {
+  const sym = normalizeSymbol(symbol);
   const rCfg = acc.riskConfig;
   const sCfg = state.sessionConfig;
   const { dailyR, dailyPct, consecLosses } = getDailyStats(acc);
@@ -539,11 +677,12 @@ function checkGuards(acc) {
     }
   }
 
-  if (sCfg.spreadGuardEnabled && Number(acc.currentSpreadPips) > Number(sCfg.maxSpreadPips || 3.5)) {
-    return { blocked: true, reason: `Spread Tinggi (${acc.currentSpreadPips}p > ${sCfg.maxSpreadPips}p)` };
+  const spreadPips = Number(acc.spreadBySymbol?.[sym] ?? getSymbolSpec(sym).defaultSpreadPips);
+  if (sCfg.spreadGuardEnabled && spreadPips > Number(sCfg.maxSpreadPips || getSymbolSpec(sym).maxSpreadPips)) {
+    return { blocked: true, reason: `Spread ${sym} Tinggi (${spreadPips}p > ${sCfg.maxSpreadPips}p)` };
   }
 
-  const sess = getSessionStatusWib();
+  const sess = getSessionStatusWib(sym);
   if (!sess.ok) {
     return { blocked: true, reason: `Sesi Tutup (${sess.label})` };
   }
@@ -551,22 +690,28 @@ function checkGuards(acc) {
   return { blocked: false, reason: "" };
 }
 
-function computeLot(acc, slPips) {
+function computeLot(acc, symbol, slPips) {
+  const sym = normalizeSymbol(symbol);
+  const spec = getSymbolSpec(sym);
   const cfg = acc.riskConfig;
   if (cfg.lotMode === "fixed_lot") {
     return Number(Math.max(0.01, Number(cfg.fixedLot || 0.01)).toFixed(2));
   }
   const riskMoney = Number(acc.balance || 100) * (Number(cfg.riskPercent || 1.0) / 100);
-  const slUsdPerLot = Math.max(0.1, Number(slPips || 10) * 0.1 * 100);
+  const slPoints = Math.max(0.01, Number(slPips || spec.defaultSlPips) / spec.pipsPerPoint);
+  const slUsdPerLot = Math.max(0.01, slPoints * spec.usdPerPointPerLot);
   let lot = riskMoney / slUsdPerLot;
   lot = Math.min(lot, Number(cfg.maxLot || 0.5));
   return Number(Math.max(0.01, lot).toFixed(2));
 }
 
 function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, reasonLabel) {
+  const sym = normalizeSymbol(pos.pair || state.activeSymbol);
+  const spec = getSymbolSpec(sym);
   const lot = Number(pos.lot || 0.01);
-  const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || 10));
-  const slUsd = Math.max(0.01, slPips * 0.1 * 100 * lot);
+  const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || spec.defaultSlPips));
+  const slPoints = slPips / spec.pipsPerPoint;
+  const slUsd = Math.max(0.01, slPoints * spec.usdPerPointPerLot * lot);
   const roundedUsd = Number(realizedUsd.toFixed(2));
   const realizedR = Number((roundedUsd / slUsd).toFixed(2));
 
@@ -580,7 +725,7 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
   acc.journal.unshift({
     id: pos.id,
     env: acc.env,
-    pair: pos.pair || "XAU/USD",
+    pair: sym,
     leg: pos.leg || "",
     timeframe: pos.timeframe || "M1",
     side: pos.side,
@@ -590,7 +735,7 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
     slPips,
     tpPips: Number(pos.tpPips || 15),
     pips: Number(pips.toFixed(1)),
-    score: Number(pos.score || state.aiEvaluation.score || 75),
+    score: Number(pos.score || getSymbolEval(sym).score || 75),
     r: realizedR,
     profitUsd: roundedUsd,
     closeReason: reasonLabel,
@@ -601,7 +746,7 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
   writeVpsLog(
     roundedUsd >= 0 ? "INFO" : "WARN",
     "CLOSE_POS",
-    `[${acc.env.toUpperCase()}] Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
+    `[${acc.env.toUpperCase()}] [${sym}] Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
     {
       id: pos.id,
       entry: pos.entry,
@@ -614,12 +759,11 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
   );
 }
 
-function monitorAccountPositions(acc, currentPrice) {
+function monitorAccountPositions(acc) {
   const cfg = acc.riskConfig || {};
   const quickCloseEnabled = cfg.quickCloseEnabled !== false;
   const targetUsdPerSinglePos = Number(cfg.quickCloseUsd ?? 0.5);
   const minQuickPips = Number(cfg.quickClosePips ?? 5.0);
-  const slPipsDefault = Math.max(0.5, Number(cfg.slPipsDefault ?? 10.0));
   const maxLossUsdPerPos = Number(cfg.maxLossUsdPerPos ?? 0);
   const lockEnabled = Boolean(cfg.profitLockEnabled);
   const lockTriggerR = Number(cfg.lockTriggerR ?? 0.6);
@@ -629,18 +773,25 @@ function monitorAccountPositions(acc, currentPrice) {
   const stillOpen = [];
 
   for (const pos of acc.openPositions) {
+    const sym = normalizeSymbol(pos.pair || state.activeSymbol);
+    const spec = getSymbolSpec(sym);
+    const currentPrice = getCurrentPrice(sym);
+
     const { pips, floatingUsd, floatingR } = calcFloatingMetrics(acc, pos, currentPrice);
     const entry = Number(pos.entry);
-    const slPips = Math.max(0.5, Number(pos.slPips || slPipsDefault));
-    const slPoints = slPips / 10;
+    const slPips = Math.max(0.5, Number(pos.slPips || cfg.slPipsDefault || spec.defaultSlPips));
+    const slPoints = slPips / spec.pipsPerPoint;
     const hardSlPrice = pos.side === "BUY" ? entry - slPoints : entry + slPoints;
     const tpPrice = Number(
-      pos.tp || (pos.side === "BUY" ? entry + (Number(pos.tpPips || 15) / 10) : entry - (Number(pos.tpPips || 15) / 10))
+      pos.tp ||
+        (pos.side === "BUY"
+          ? entry + Number(pos.tpPips || slPips * 1.5) / spec.pipsPerPoint
+          : entry - Number(pos.tpPips || slPips * 1.5) / spec.pipsPerPoint)
     );
 
     if (maxLossUsdPerPos > 0 && floatingUsd <= -Math.abs(maxLossUsdPerPos)) {
       const cappedLoss = -Math.min(Math.abs(floatingUsd), Math.abs(maxLossUsdPerPos));
-      const cappedPips = -(Math.abs(cappedLoss) / (100 * Number(pos.lot || 0.01))) * 10;
+      const cappedPips = -(Math.abs(cappedLoss) / (spec.usdPerPointPerLot * Number(pos.lot || 0.01))) * spec.pipsPerPoint;
       closeSinglePositionToJournal(acc, pos, currentPrice, Number(cappedPips.toFixed(1)), cappedLoss, "MAX_LOSS_PER_POS");
       changed = true;
       continue;
@@ -648,7 +799,7 @@ function monitorAccountPositions(acc, currentPrice) {
 
     const hitSl = pos.side === "BUY" ? currentPrice <= hardSlPrice : currentPrice >= hardSlPrice;
     if (hitSl) {
-      const lossUsd = -Math.abs(slPips * 0.1 * 100 * Number(pos.lot || 0.01));
+      const lossUsd = -Math.abs(slPoints * spec.usdPerPointPerLot * Number(pos.lot || 0.01));
       closeSinglePositionToJournal(acc, pos, hardSlPrice, -slPips, lossUsd, "STOP_LOSS");
       changed = true;
       continue;
@@ -674,7 +825,7 @@ function monitorAccountPositions(acc, currentPrice) {
     }
 
     if (lockEnabled && lockTriggerR > lockSecureR && floatingR >= lockTriggerR) {
-      const lockOffsetPoints = (lockSecureR * slPips) / 10;
+      const lockOffsetPoints = (lockSecureR * slPips) / spec.pipsPerPoint;
       const newSl = pos.side === "BUY" ? entry + lockOffsetPoints : entry - lockOffsetPoints;
       if (pos.side === "BUY" && newSl > Number(pos.slCurrent)) {
         pos.slCurrent = Number(newSl.toFixed(2));
@@ -701,9 +852,9 @@ function monitorAccountPositions(acc, currentPrice) {
   return false;
 }
 
-function monitorAllAccountsPositions(currentPrice) {
-  const dChanged = monitorAccountPositions(getAccount("demo"), currentPrice);
-  const rChanged = monitorAccountPositions(getAccount("real"), currentPrice);
+function monitorAllAccountsPositions() {
+  const dChanged = monitorAccountPositions(getAccount("demo"));
+  const rChanged = monitorAccountPositions(getAccount("real"));
   if (dChanged || rChanged) {
     saveStateToDisk();
   }
@@ -711,6 +862,9 @@ function monitorAllAccountsPositions(currentPrice) {
 
 async function dispatchToExecutor(acc, pos) {
   if (EXECUTION_MODE !== "metaapi") return null;
+  const sym = normalizeSymbol(pos.pair || state.activeSymbol);
+  const spec = getSymbolSpec(sym);
+
   const prevAccountId = process.env.METAAPI_ACCOUNT_ID;
   const prevLotSize = process.env.LOT_SIZE;
   const prevSymbol = process.env.BROKER_SYMBOL;
@@ -722,13 +876,15 @@ async function dispatchToExecutor(acc, pos) {
 
   if (envSpecificAccountId) process.env.METAAPI_ACCOUNT_ID = envSpecificAccountId;
   process.env.LOT_SIZE = String(pos.lot);
-  process.env.BROKER_SYMBOL = BROKER_SYMBOL;
+  process.env.BROKER_SYMBOL = spec.brokerSymbol;
 
   try {
     const exec = makeExecutor("metaapi");
     const res = await exec.open({
       id: pos.id,
-      pair: pos.pair || "XAU/USD",
+      env: acc.env,
+      lot: pos.lot,
+      pair: sym,
       side: pos.side,
       entry: pos.entry,
       sl: pos.slCurrent,
@@ -745,22 +901,26 @@ async function dispatchToExecutor(acc, pos) {
   }
 }
 
-async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = null, customEntries = null, sourceMode = "AUTO") {
+async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = null, customEntries = null, sourceMode = "AUTO", symbolOverride = null) {
   const acc = getAccount(env);
+  const sym = normalizeSymbol(symbolOverride || state.activeSymbol);
+  const spec = getSymbolSpec(sym);
+  const evalObj = getSymbolEval(sym);
+  const entryPrice = getCurrentPrice(sym);
 
   if (side === "SKIP") {
     acc.journal.unshift({
       id: `skip_${Date.now()}`,
       env: acc.env,
-      pair: "XAU/USD",
+      pair: sym,
       timeframe: tfLabel,
       side: "SKIP",
       lot: 0,
-      entry: Number(state.livePrice || 3630.4),
+      entry: entryPrice,
       slPips: 0,
       tpPips: 0,
       pips: 0,
-      score: Number(scoreOverride ?? state.aiEvaluation.score ?? 50),
+      score: Number(scoreOverride ?? evalObj.score ?? 50),
       r: 0,
       profitUsd: 0,
       date: getTodayIsoWib(),
@@ -770,9 +930,9 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
     return { ok: true, opened: 0 };
   }
 
-  const guard = checkGuards(acc);
+  const guard = checkGuards(acc, sym);
   if (guard.blocked) {
-    writeVpsLog("WARN", "GUARD_BLOCK", `[${acc.env.toUpperCase()}] Entry ${side} ditahan: ${guard.reason}`, { mode: sourceMode });
+    writeVpsLog("WARN", "GUARD_BLOCK", `[${acc.env.toUpperCase()}] [${sym}] Entry ${side} ditahan: ${guard.reason}`, { mode: sourceMode });
     return { ok: false, blocked: true, reason: guard.reason };
   }
 
@@ -787,23 +947,22 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
     availableSlots,
     Math.max(1, Number(customEntries ?? cfg.entriesPerSignal ?? 2))
   );
-  const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? 10.0));
+  const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? spec.defaultSlPips));
   const tpPips = Number((slPips * Number(cfg.rrTarget || 1.5)).toFixed(1));
-  const lot = computeLot(acc, slPips);
-  const entryPrice = Number(state.livePrice || 3630.4);
-  const score = Number(scoreOverride ?? state.aiEvaluation.score ?? 75);
+  const lot = computeLot(acc, sym, slPips);
+  const score = Number(scoreOverride ?? evalObj.score ?? 75);
 
-  const slDelta = slPips / 10;
-  const tpDelta = tpPips / 10;
+  const slDelta = slPips / spec.pipsPerPoint;
+  const tpDelta = tpPips / spec.pipsPerPoint;
   const slPrice = side === "BUY" ? entryPrice - slDelta : entryPrice + slDelta;
   const tpPrice = side === "BUY" ? entryPrice + tpDelta : entryPrice - tpDelta;
 
   const created = [];
   for (let i = 1; i <= entriesCount; i++) {
     const pos = {
-      id: `pos_${acc.env}_${Date.now()}_${i}_${Math.floor(Math.random() * 1000)}`,
+      id: `pos_${acc.env}_${sym.replace("/", "")}_${Date.now()}_${i}_${Math.floor(Math.random() * 1000)}`,
       env: acc.env,
-      pair: "XAU/USD",
+      pair: sym,
       leg: entriesCount > 1 ? `Leg ${i}/${entriesCount}` : "Single",
       timeframe: tfLabel,
       side,
@@ -825,7 +984,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
         const execInfo = await dispatchToExecutor(acc, pos);
         if (execInfo?.note) pos.brokerNote = execInfo.note;
       } catch (err) {
-        writeVpsLog("ERROR", "EXECUTOR", `Gagal kirim order ke MetaApi (${acc.env}): ${err.message}`);
+        writeVpsLog("ERROR", "EXECUTOR", `Gagal kirim order ke MetaApi (${acc.env} ${sym}): ${err.message}`);
       }
     }
 
@@ -833,8 +992,9 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
     created.push(pos);
   }
 
-  state.aiEvaluation = {
-    ...state.aiEvaluation,
+  state.evalBySymbol[sym] = {
+    ...evalObj,
+    symbol: sym,
     timeframe: tfLabel,
     side,
     price: entryPrice,
@@ -843,70 +1003,75 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
   };
 
   saveStateToDisk();
-  writeVpsLog("INFO", "OPEN_POS", `[${acc.env.toUpperCase()}] Membuka ${created.length} posisi ${side} (${sourceMode})`, {
+  writeVpsLog("INFO", "OPEN_POS", `[${acc.env.toUpperCase()}] [${sym}] Membuka ${created.length} posisi ${side} (${sourceMode})`, {
     entry: Number(entryPrice.toFixed(2)),
     lot,
     slPips,
     tpPips,
     score,
-    feed: liveFeedSource,
+    feed: liveFeedSourceBySymbol[sym],
   });
   return { ok: true, opened: created.length, positions: created };
 }
 
-function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS") {
+function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS", symbol = "BTC/USD") {
+  const sym = normalizeSymbol(symbol);
   const numericPrice = Number(newPrice);
-  if (!Number.isFinite(numericPrice) || numericPrice <= 100) return;
+  if (!Number.isFinite(numericPrice) || numericPrice <= 10) return;
 
-  state.bars = ensureBarsCurrentTime(state.bars, numericPrice);
-  const prevPrice = Number(state.livePrice || numericPrice);
-  state.livePrice = Number(numericPrice.toFixed(2));
-  liveFeedSource = sourceName;
+  const bars = getSymbolBars(sym);
+  const prevPrice = getCurrentPrice(sym);
+  const cleanPrice = Number(numericPrice.toFixed(2));
+  state.prices[sym] = cleanPrice;
+  liveFeedSourceBySymbol[sym] = sourceName;
+
   if (sourceName !== "SIMULATION" && sourceName !== "MICRO_TICK") {
-    lastExternalLiveAt = Date.now();
+    lastExternalLiveAt[sym] = Date.now();
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
   const currentMinuteSec = Math.floor(nowSec / 60) * 60;
-  const lastBar = state.bars[state.bars.length - 1];
+  const lastBar = bars[bars.length - 1];
 
   if (!lastBar || lastBar.time < currentMinuteSec) {
-    state.bars.push({
+    bars.push({
       time: currentMinuteSec,
       open: prevPrice,
-      high: Number(Math.max(prevPrice, state.livePrice).toFixed(2)),
-      low: Number(Math.min(prevPrice, state.livePrice).toFixed(2)),
-      close: state.livePrice,
+      high: Number(Math.max(prevPrice, cleanPrice).toFixed(2)),
+      low: Number(Math.min(prevPrice, cleanPrice).toFixed(2)),
+      close: cleanPrice,
     });
-    if (state.bars.length > 200) state.bars.shift();
+    if (bars.length > 200) bars.shift();
   } else {
-    lastBar.close = state.livePrice;
-    lastBar.high = Number(Math.max(lastBar.high, state.livePrice).toFixed(2));
-    lastBar.low = Number(Math.min(lastBar.low, state.livePrice).toFixed(2));
+    lastBar.close = cleanPrice;
+    lastBar.high = Number(Math.max(lastBar.high, cleanPrice).toFixed(2));
+    lastBar.low = Number(Math.min(lastBar.low, cleanPrice).toFixed(2));
   }
 
-  const evalM1 = evaluateM1ScalpSetup(state.bars, state.livePrice);
-  state.aiEvaluation = evalM1;
+  const evalM1 = evaluateM1ScalpSetup(sym, bars, cleanPrice);
+  state.evalBySymbol[sym] = evalM1;
 
-  for (const envName of ["demo", "real"]) {
-    const acc = getAccount(envName);
-    const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
-    if (
-      !mt5Recent &&
-      acc.isAutoExec &&
-      !acc.isPaused &&
-      acc.openPositions.length === 0 &&
-      Date.now() - Number(acc.lastAutoSignalAt || 0) >= 45000
-    ) {
-      const guard = checkGuards(acc);
-      if (!guard.blocked && evalM1.decision === "VALID" && evalM1.score >= MIN_AI_SCORE) {
-        acc.lastAutoSignalAt = Date.now();
-        openSignalPositions(envName, evalM1.side, "M1", evalM1.score, null, "AUTO_M1");
+  if (sym === state.activeSymbol) {
+    for (const envName of ["demo", "real"]) {
+      const acc = getAccount(envName);
+      const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
+      if (
+        !mt5Recent &&
+        acc.isAutoExec &&
+        !acc.isPaused &&
+        acc.openPositions.length === 0 &&
+        Date.now() - Number(acc.lastAutoSignalAt || 0) >= 45000
+      ) {
+        const guard = checkGuards(acc, sym);
+        if (!guard.blocked && evalM1.decision === "VALID" && evalM1.score >= MIN_AI_SCORE) {
+          acc.lastAutoSignalAt = Date.now();
+          openSignalPositions(envName, evalM1.side, "M1", evalM1.score, null, "AUTO_M1", sym);
+        }
       }
     }
   }
 
-  monitorAllAccountsPositions(state.livePrice);
+  monitorAllAccountsPositions();
 }
 
 /* ================= TWELVE DATA REALTIME WEBSOCKET + REST BACKUP ================= */
@@ -927,17 +1092,17 @@ function connectTwelveDataWebSocket() {
   }
 
   const wsUrl = `wss://ws.twelvedata.com/v1/quotes/price?apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
-  writeVpsLog("INFO", "TD_WS", "Menghubungkan ke Twelve Data Real-Time WebSocket...");
+  writeVpsLog("INFO", "TD_WS", "Menghubungkan ke Twelve Data Real-Time WebSocket (XAU/USD & BTC/USD)...");
 
   const ws = new globalThis.WebSocket(wsUrl);
   tdWs = ws;
 
   ws.addEventListener("open", () => {
-    writeVpsLog("INFO", "TD_WS", "Terhubung ke Twelve Data WebSocket, subscribe XAU/USD");
+    writeVpsLog("INFO", "TD_WS", "Terhubung ke Twelve Data WebSocket, subscribe XAU/USD, BTC/USD");
     try {
       ws.send(JSON.stringify({
         action: "subscribe",
-        params: { symbols: "XAU/USD" },
+        params: { symbols: "XAU/USD,BTC/USD" },
       }));
     } catch {}
 
@@ -953,14 +1118,14 @@ function connectTwelveDataWebSocket() {
   ws.addEventListener("message", (event) => {
     const activeAcc = getAccount(state.activeEnv);
     if (activeAcc.isPaused) return;
-    if (Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000) return;
 
     try {
       const rawText = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
       const msg = JSON.parse(rawText);
       if (msg.event === "price" && msg.price !== undefined && !Number.isNaN(Number(msg.price))) {
-        lastWsTickAt = Date.now();
-        applyIncomingPrice(Number(msg.price), "TWELVEDATA_WS");
+        const sym = normalizeSymbol(msg.symbol || state.activeSymbol);
+        lastWsTickAt[sym] = Date.now();
+        applyIncomingPrice(Number(msg.price), "TWELVEDATA_WS", sym);
       }
     } catch (err) {
       writeVpsLog("ERROR", "TD_WS", "Gagal parse pesan WebSocket Twelve Data", { error: err.message });
@@ -987,14 +1152,16 @@ async function fetchTwelveDataRestBackup() {
   if (!LIVE_PRICE_API_KEY) return;
   const activeAcc = getAccount(state.activeEnv);
   if (activeAcc.isPaused) return;
-  if (Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000) return;
-  if (Date.now() - lastWsTickAt < 3500) return;
+
+  const sym = normalizeSymbol(state.activeSymbol);
+  const spec = getSymbolSpec(sym);
+  if (Date.now() - (lastWsTickAt[sym] || 0) < 3500) return;
 
   try {
     const endpoint =
       LIVE_PRICE_PROVIDER === "finnhub"
-        ? `https://finnhub.io/api/v1/quote?symbol=OANDA:XAU_USD&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`
-        : `https://api.twelvedata.com/price?symbol=XAU/USD&apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
+        ? `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(spec.finnhubSymbol)}&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`
+        : `https://api.twelvedata.com/price?symbol=${encodeURIComponent(sym)}&apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
 
     const res = await fetch(endpoint);
     if (!res.ok) return;
@@ -1002,10 +1169,10 @@ async function fetchTwelveDataRestBackup() {
     const rawPrice = LIVE_PRICE_PROVIDER === "finnhub" ? data?.c : data?.price;
 
     if (rawPrice !== undefined && !Number.isNaN(Number(rawPrice))) {
-      applyIncomingPrice(Number(rawPrice), "TWELVEDATA_REST");
+      applyIncomingPrice(Number(rawPrice), "TWELVEDATA_REST", sym);
     }
   } catch (err) {
-    writeVpsLog("ERROR", "TD_REST", "Gagal mengambil harga REST Twelve Data", { error: err.message });
+    writeVpsLog("ERROR", "TD_REST", `Gagal mengambil harga REST ${sym}`, { error: err.message });
   }
 }
 
@@ -1013,17 +1180,19 @@ function advanceMarketTick() {
   const activeAcc = getAccount(state.activeEnv);
   if (activeAcc.isPaused) return;
 
-  const mt5Recent = Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000;
-  const freshExternalTick = Date.now() - lastExternalLiveAt < 4000;
+  for (const sym of ["XAU/USD", "BTC/USD"]) {
+    const spec = getSymbolSpec(sym);
+    const mt5Recent = Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000 && sym === state.activeSymbol;
+    const freshExternalTick = Date.now() - (lastExternalLiveAt[sym] || 0) < 4000;
 
-  if (!mt5Recent && !freshExternalTick) {
-    const prevPrice = Number(state.livePrice || 3630.4);
-    const microStep = Math.sin(Date.now() / 1600) * 0.05 + (Math.random() - 0.5) * 0.08;
-    const nextPrice = Number(Math.max(1500, prevPrice + microStep).toFixed(2));
-    applyIncomingPrice(nextPrice, LIVE_PRICE_API_KEY ? "MICRO_TICK" : "SIMULATION");
-  } else {
-    monitorAllAccountsPositions(Number(state.livePrice));
+    if (!mt5Recent && !freshExternalTick) {
+      const prevPrice = getCurrentPrice(sym);
+      const microStep = Math.sin(Date.now() / 1600) * (spec.simStep * 0.6) + (Math.random() - 0.5) * spec.simStep;
+      const nextPrice = Number(Math.max(10, prevPrice + microStep).toFixed(2));
+      applyIncomingPrice(nextPrice, LIVE_PRICE_API_KEY ? "MICRO_TICK" : "SIMULATION", sym);
+    }
   }
+  monitorAllAccountsPositions();
 }
 
 function resolveRequestEnv(req, parsedUrl, body = null) {
@@ -1037,17 +1206,39 @@ function resolveRequestEnv(req, parsedUrl, body = null) {
   return normalizeEnv(candidate);
 }
 
-function buildStateResponsePayload(env, tf = "1") {
+function resolveRequestSymbol(req, parsedUrl, body = null) {
+  const candidate =
+    body?.symbol ||
+    parsedUrl.searchParams.get("symbol") ||
+    req.headers["x-symbol"] ||
+    state.activeSymbol ||
+    "BTC/USD";
+  return normalizeSymbol(candidate);
+}
+
+function buildStateResponsePayload(env, tf = "1", symbolOverride = null) {
   const targetEnv = normalizeEnv(env);
+  const targetSym = normalizeSymbol(symbolOverride || state.activeSymbol || "BTC/USD");
+  const spec = getSymbolSpec(targetSym);
   const acc = getAccount(targetEnv);
-  const sess = getSessionStatusWib();
+  const sess = getSessionStatusWib(targetSym);
+  const currentPrice = getCurrentPrice(targetSym);
+  const bars = getSymbolBars(targetSym);
+  const aiEvaluation = getSymbolEval(targetSym);
+  const currentSpreadPips = Number(acc.spreadBySymbol?.[targetSym] ?? spec.defaultSpreadPips);
+
   const mt5Connected = Date.now() - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
-  const isLiveFeedActive = mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 15000);
+  const isLiveFeedActive = mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - (lastExternalLiveAt[targetSym] || 0) < 15000);
 
   const flatState = {
     broker: "exness",
     brokerEnv: targetEnv,
     activeEnv: state.activeEnv,
+    symbol: targetSym,
+    activeSymbol: state.activeSymbol,
+    availableSymbols: Object.keys(SYMBOL_SPECS),
+    symbolSpec: spec,
+    prices: state.prices,
     executionMode: EXECUTION_MODE,
     isAutoExec: acc.isAutoExec,
     isPaused: acc.isPaused,
@@ -1055,15 +1246,15 @@ function buildStateResponsePayload(env, tf = "1") {
     initialBalance: acc.initialBalance,
     balance: acc.balance,
     equity: acc.equity ?? acc.balance,
-    currentSpreadPips: acc.currentSpreadPips,
+    currentSpreadPips,
     brokerAccount: acc.brokerAccount,
     riskConfig: acc.riskConfig,
     sessionConfig: state.sessionConfig,
     newsConfig: state.newsConfig,
-    aiEvaluation: state.aiEvaluation,
+    aiEvaluation,
     openPositions: acc.openPositions,
     journal: acc.journal,
-    livePrice: state.livePrice,
+    livePrice: currentPrice,
   };
 
   return {
@@ -1071,16 +1262,19 @@ function buildStateResponsePayload(env, tf = "1") {
     tf,
     broker: "exness",
     env: targetEnv,
+    symbol: targetSym,
+    availableSymbols: Object.keys(SYMBOL_SPECS),
+    symbolSpec: spec,
     mt5Connected,
     liveFeedActive: isLiveFeedActive,
-    liveFeedSource,
-    livePrice: state.livePrice,
+    liveFeedSource: liveFeedSourceBySymbol[targetSym] || "SIMULATION",
+    livePrice: currentPrice,
     marketCondition: {
-      bias: state.aiEvaluation?.side === "SELL" ? "M1 Bearish / Sell" : "M1 Bullish / Buy",
+      bias: aiEvaluation?.side === "SELL" ? "M1 Bearish / Sell" : "M1 Bullish / Buy",
       session: sess.label,
       newsStatus: state.newsConfig?.enabled ? "GUARD ON" : "NONE",
     },
-    bars: state.bars,
+    bars,
     state: flatState,
   };
 }
@@ -1090,7 +1284,7 @@ function sendJson(res, statusCode, payload) {
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env, X-Symbol",
   });
   res.end(JSON.stringify(payload));
 }
@@ -1136,7 +1330,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env, X-Symbol",
     });
     res.end();
     return;
@@ -1165,6 +1359,22 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, message: "Email atau password salah" });
     }
 
+    if (req.method === "POST" && pathname === "/api/symbol") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const nextSym = resolveRequestSymbol(req, parsedUrl, body);
+      const applyDefaults = body.applyRecommendedRisk !== false;
+
+      switchActiveSymbol(nextSym, applyDefaults);
+      saveStateToDisk();
+      writeVpsLog("INFO", "SYMBOL_SWITCH", `Simbol aktif diubah ke ${nextSym}`, {
+        env: targetEnv,
+        price: getCurrentPrice(nextSym),
+        applyDefaults,
+      });
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, parsedUrl.searchParams.get("tf") || "1", nextSym));
+    }
+
     if (req.method === "POST" && pathname === "/api/broker/account") {
       const body = await readJsonBody(req);
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
@@ -1190,7 +1400,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && pathname === "/api/state") {
       const tf = parsedUrl.searchParams.get("tf") || "1";
       const targetEnv = resolveRequestEnv(req, parsedUrl);
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, tf));
+      const querySym = parsedUrl.searchParams.get("symbol");
+      if (querySym && normalizeSymbol(querySym) !== state.activeSymbol) {
+        switchActiveSymbol(querySym, false);
+      }
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, tf, state.activeSymbol));
     }
 
     if (req.method === "GET" && pathname === "/api/logs") {
@@ -1212,6 +1426,11 @@ const server = http.createServer(async (req, res) => {
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
       state.activeEnv = targetEnv;
       const acc = getAccount(targetEnv);
+
+      if (body.symbol) {
+        switchActiveSymbol(body.symbol, Boolean(body.applyRecommendedRisk));
+      }
+      const activeSym = state.activeSymbol;
 
       if (body.riskConfig) {
         acc.riskConfig = { ...acc.riskConfig, ...body.riskConfig };
@@ -1237,18 +1456,17 @@ const server = http.createServer(async (req, res) => {
         }
       }
       if (body.currentSpreadPips !== undefined && !Number.isNaN(Number(body.currentSpreadPips))) {
-        acc.currentSpreadPips = Number(body.currentSpreadPips);
+        acc.spreadBySymbol[activeSym] = Number(body.currentSpreadPips);
       }
 
       saveStateToDisk();
-      writeVpsLog("INFO", "SETTINGS", `[${targetEnv.toUpperCase()}] Konfigurasi disimpan`, {
-        syncBalanceFromBroker: acc.syncBalanceFromBroker,
+      writeVpsLog("INFO", "SETTINGS", `[${targetEnv.toUpperCase()}] [${activeSym}] Konfigurasi disimpan`, {
         initialBalance: acc.initialBalance,
         balance: acc.balance,
         tpUsd: acc.riskConfig.quickCloseUsd,
         slPips: acc.riskConfig.slPipsDefault,
       });
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "1"));
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "1", activeSym));
     }
 
     if (req.method === "POST" && pathname === "/api/mode") {
@@ -1269,13 +1487,14 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/api/trade/manual") {
       const body = await readJsonBody(req);
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const targetSym = resolveRequestSymbol(req, parsedUrl, body);
       const action = String(body.action || "BUY").toUpperCase();
       const tfLabel = String(body.timeframe || "M1").toUpperCase();
-      const result = await openSignalPositions(targetEnv, action, tfLabel, null, null, "MANUAL");
+      const result = await openSignalPositions(targetEnv, action, tfLabel, null, null, "MANUAL", targetSym);
       if (!result.ok) {
-        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", ...buildStateResponsePayload(targetEnv, "1") });
+        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", ...buildStateResponsePayload(targetEnv, "1", targetSym) });
       }
-      return sendJson(res, 200, { ok: true, opened: result.opened, ...buildStateResponsePayload(targetEnv, "1") });
+      return sendJson(res, 200, { ok: true, opened: result.opened, ...buildStateResponsePayload(targetEnv, "1", targetSym) });
     }
 
     if (req.method === "POST" && pathname === "/api/trade/close") {
@@ -1283,10 +1502,11 @@ const server = http.createServer(async (req, res) => {
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
       const acc = getAccount(targetEnv);
       const targetId = body.id;
-      const currentPrice = Number(state.livePrice || 3630.4);
 
       if (targetId === "ALL") {
         for (const pos of acc.openPositions) {
+          const sym = normalizeSymbol(pos.pair || state.activeSymbol);
+          const currentPrice = getCurrentPrice(sym);
           const { pips, floatingUsd } = calcFloatingMetrics(acc, pos, currentPrice);
           closeSinglePositionToJournal(acc, pos, currentPrice, pips, floatingUsd, "MANUAL_CLOSE_ALL");
         }
@@ -1297,6 +1517,8 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", ...buildStateResponsePayload(targetEnv, "1") });
         }
         const [pos] = acc.openPositions.splice(idx, 1);
+        const sym = normalizeSymbol(pos.pair || state.activeSymbol);
+        const currentPrice = getCurrentPrice(sym);
         const { pips, floatingUsd } = calcFloatingMetrics(acc, pos, currentPrice);
         closeSinglePositionToJournal(acc, pos, currentPrice, pips, floatingUsd, "MANUAL_CLOSE");
       }
@@ -1326,23 +1548,26 @@ const server = http.createServer(async (req, res) => {
       const trades = Array.isArray(body.trades) ? body.trades : [];
       const replaceExisting = Boolean(body.replaceExisting);
 
-      const normalized = trades.map((t, idx) => ({
-        id: t.id || `bt_${targetEnv}_${Date.now()}_${idx}`,
-        env: targetEnv,
-        pair: t.pair || "XAU/USD",
-        timeframe: String(t.timeframe || "M1").toUpperCase(),
-        side: String(t.side || "BUY").toUpperCase(),
-        lot: Number(t.lot || 0.01),
-        entry: Number(t.entry || state.livePrice || 3630.4),
-        slPips: Number(t.slPips || 10),
-        tpPips: Number(t.tpPips || 15),
-        pips: Number(t.pips || 0),
-        score: Number(t.score || 75),
-        r: Number(t.r || 0),
-        profitUsd: Number(t.profitUsd ?? 0),
-        date: t.date || getTodayIsoWib(),
-        time: t.time || getNowTimeWib(),
-      }));
+      const normalized = trades.map((t, idx) => {
+        const sym = normalizeSymbol(t.pair || state.activeSymbol);
+        return {
+          id: t.id || `bt_${targetEnv}_${Date.now()}_${idx}`,
+          env: targetEnv,
+          pair: sym,
+          timeframe: String(t.timeframe || "M1").toUpperCase(),
+          side: String(t.side || "BUY").toUpperCase(),
+          lot: Number(t.lot || 0.01),
+          entry: Number(t.entry || getCurrentPrice(sym)),
+          slPips: Number(t.slPips || 10),
+          tpPips: Number(t.tpPips || 15),
+          pips: Number(t.pips || 0),
+          score: Number(t.score || 75),
+          r: Number(t.r || 0),
+          profitUsd: Number(t.profitUsd ?? 0),
+          date: t.date || getTodayIsoWib(),
+          time: t.time || getNowTimeWib(),
+        };
+      });
 
       acc.journal = replaceExisting ? normalized : [...normalized, ...acc.journal];
       saveStateToDisk();
@@ -1353,19 +1578,20 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick")) {
       const body = await readJsonBody(req);
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const targetSym = resolveRequestSymbol(req, parsedUrl, body);
       const acc = getAccount(targetEnv);
       lastMt5HeartbeatAt[targetEnv] = Date.now();
 
       if (body.spreadPips !== undefined && !Number.isNaN(Number(body.spreadPips))) {
-        acc.currentSpreadPips = Number(body.spreadPips);
+        acc.spreadBySymbol[targetSym] = Number(body.spreadPips);
       }
       if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
         applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
       }
       if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
-        applyIncomingPrice(Number(body.price), `EXNESS_MT5_${targetEnv.toUpperCase()}`);
+        applyIncomingPrice(Number(body.price), `EXNESS_MT5_${targetEnv.toUpperCase()}`, targetSym);
       } else {
-        monitorAllAccountsPositions(Number(state.livePrice));
+        monitorAllAccountsPositions();
       }
       saveStateToDisk();
 
@@ -1373,10 +1599,11 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         broker: "exness",
         env: targetEnv,
+        symbol: targetSym,
         balance: acc.balance,
         equity: acc.equity,
-        livePrice: state.livePrice,
-        aiEvaluation: state.aiEvaluation,
+        livePrice: getCurrentPrice(targetSym),
+        aiEvaluation: getSymbolEval(targetSym),
       });
     }
 
@@ -1390,6 +1617,7 @@ const server = http.createServer(async (req, res) => {
 loadStateFromDisk();
 writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
   broker: "exness",
+  activeSymbol: state.activeSymbol,
   executionMode: EXECUTION_MODE,
   feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
   minAiScore: MIN_AI_SCORE,

@@ -16,11 +16,9 @@ const metaapi = {
     if (!token || !accountId) {
       throw new Error("METAAPI_TOKEN atau METAAPI_ACCOUNT_ID belum diisi di .env");
     }
-
     const side = overrideSide || row.side;
     const actionType = side === "BUY" ? "ORDER_TYPE_BUY" : "ORDER_TYPE_SELL";
 
-    // Jika user membalik arah tombol (misal sinyal BUY tapi klik SELL), SL & TP ditukar jaraknya
     let sl = Number(row.sl);
     let tp = Number(row.tp1);
     const entry = Number(row.entry);
@@ -31,9 +29,7 @@ const metaapi = {
       tp = side === "BUY" ? entry + reward : entry - reward;
     }
 
-    // Sesuaikan nama symbol broker jika ada akhiran (misal XAUUSDm / XAUUSD.a)
     const symbol = process.env.BROKER_SYMBOL || row.pair;
-
     const url = `https://mt-client-api-v1.agiliumtrade.agiliumtrade.ai/users/current/accounts/${accountId}/trade`;
     const payload = {
       actionType,

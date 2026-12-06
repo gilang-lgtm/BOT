@@ -13,6 +13,7 @@ const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicantik")
 const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
 const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
+const LOCKED_TF = "M5";
 
 function resolveStateFilePath() {
   if (process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
@@ -176,12 +177,12 @@ function createInitialBars(symbol = "XAU/USD", basePriceOverride = null, count =
   const spec = getSymbolSpec(symbol);
   const basePrice = Number(basePriceOverride || spec.defaultPrice);
   const nowSec = Math.floor(Date.now() / 1000);
-  const currentMinuteSec = Math.floor(nowSec / 60) * 60;
+  const currentM5Sec = Math.floor(nowSec / 300) * 300;
   const bars = [];
   let price = basePrice;
 
   for (let i = count - 1; i >= 0; i--) {
-    const time = currentMinuteSec - i * 60;
+    const time = currentM5Sec - i * 300;
     const drift = Math.sin(i * 0.35) * spec.simDrift + (Math.cos(i * 0.17) - 0.35) * (spec.simDrift * 0.55);
     const wickPad = spec.simDrift * 0.32;
     const open = Number(price.toFixed(2));
@@ -197,7 +198,7 @@ function createInitialBars(symbol = "XAU/USD", basePriceOverride = null, count =
 function ensureBarsCurrentTime(symbol, bars, fallbackPrice) {
   const nowSec = Math.floor(Date.now() / 1000);
   const lastBar = Array.isArray(bars) && bars.length > 0 ? bars[bars.length - 1] : null;
-  if (!lastBar || Math.abs(nowSec - Number(lastBar.time || 0)) > 900) {
+  if (!lastBar || Math.abs(nowSec - Number(lastBar.time || 0)) > 1800) {
     return createInitialBars(symbol, fallbackPrice, 80);
   }
   return bars;
@@ -230,6 +231,7 @@ function createDefaultAccountState(env = "demo", baseBalance = 100) {
   return {
     broker: "exness",
     env,
+    timeframe: LOCKED_TF,
     isAutoExec: true,
     isPaused: false,
     syncBalanceFromBroker: true,
@@ -266,16 +268,16 @@ function createDefaultEvaluation(symbol = "XAU/USD", priceOverride = null) {
   const p = Number(priceOverride || spec.defaultPrice);
   return {
     symbol: spec.symbol,
-    timeframe: "M1",
+    timeframe: LOCKED_TF,
     score: 65,
     decision: "VALID",
-    setupType: "M1 CANDLE + STRUCTURE",
+    setupType: "M5 CANDLE + STRUCTURE",
     side: "BUY",
     price: p,
-    trend: "M1 Bullish",
+    trend: "M5 Bullish",
     sweep: "Candle Verified",
     reasons: [
-      `+ Analisa detail candle & struktur M1 (${spec.symbol})`,
+      `+ Analisa detail candle & struktur M5 (${spec.symbol})`,
       `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
       "+ Multi-Simbol XAU/USD (MT5 Bridge) & BTC/USD aktif",
     ],
@@ -284,6 +286,7 @@ function createDefaultEvaluation(symbol = "XAU/USD", priceOverride = null) {
 
 const DEFAULT_STATE = {
   broker: "exness",
+  timeframe: LOCKED_TF,
   activeEnv: "demo",
   activeSymbol: "XAU/USD",
   prices: {
@@ -342,6 +345,7 @@ function queueMt5Command(env, cmdObj) {
   pendingMt5Commands[targetEnv].push({
     id: `cmd_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     createdAt: new Date().toISOString(),
+    timeframe: LOCKED_TF,
     ...cmdObj,
   });
   if (pendingMt5Commands[targetEnv].length > 50) {
@@ -363,6 +367,7 @@ function getAccount(env) {
   const acc = state.accounts[targetEnv];
   acc.env = targetEnv;
   acc.broker = "exness";
+  acc.timeframe = LOCKED_TF;
   acc.riskConfig = { ...DEFAULT_RISK_CONFIG, ...(acc.riskConfig || {}) };
   if (!acc.balanceAnchor || typeof acc.balanceAnchor !== "object") {
     acc.balanceAnchor = {
@@ -401,10 +406,14 @@ function getCombinedJournal(acc, includeArchive = true) {
     if (!item || typeof item !== "object") continue;
     const key = String(item.id || `${item.date || ""}_${item.time || ""}_${item.side || ""}_${item.entry || ""}`);
     if (!byId.has(key)) {
-      byId.set(key, item);
+      byId.set(key, { ...item, id: key, timeframe: LOCKED_TF });
     }
   }
-  return Array.from(byId.values());
+  return Array.from(byId.values()).sort((a, b) => {
+    const dtA = `${a.date || ""} ${a.time || ""}`;
+    const dtB = `${b.date || ""} ${b.time || ""}`;
+    return dtB.localeCompare(dtA);
+  });
 }
 
 function getAvailableJournalDates(acc) {
@@ -465,6 +474,7 @@ function getSymbolEval(symbol) {
   if (!state.evalBySymbol[sym]) {
     state.evalBySymbol[sym] = createDefaultEvaluation(sym, getCurrentPrice(sym));
   }
+  state.evalBySymbol[sym].timeframe = LOCKED_TF;
   return state.evalBySymbol[sym];
 }
 
@@ -499,6 +509,7 @@ function switchActiveSymbol(nextSymbol, applyRecommendedRisk = true) {
   const sym = normalizeSymbol(nextSymbol);
   const spec = getSymbolSpec(sym);
   state.activeSymbol = sym;
+  state.timeframe = LOCKED_TF;
 
   if (applyRecommendedRisk) {
     for (const envName of ["demo", "real"]) {
@@ -564,7 +575,7 @@ function normalizeLegacyTradeItem(item, fallbackEnv = "demo", fallbackSymbol = "
     env: normalizeEnv(item.env || fallbackEnv),
     pair: sym,
     leg: item.leg || "Single",
-    timeframe: String(item.timeframe || item.tf || "M1").toUpperCase(),
+    timeframe: LOCKED_TF,
     side: String(item.side || item.action || item.type || "BUY").toUpperCase(),
     lot: Number(item.lot ?? item.volume ?? 0.01),
     entry: Number(item.entry ?? item.openPrice ?? item.price ?? getSymbolSpec(sym).defaultPrice),
@@ -635,6 +646,7 @@ function loadStateFromDisk() {
       state = {
         ...JSON.parse(JSON.stringify(DEFAULT_STATE)),
         ...baseObj,
+        timeframe: LOCKED_TF,
         activeEnv: detectedEnv,
         activeSymbol: detectedSym,
         prices: {
@@ -691,6 +703,7 @@ function loadStateFromDisk() {
 
       writeVpsLog("INFO", "STATE_DISK", "State berhasil dimuat dari disk", {
         path: STATE_FILE_PATH,
+        timeframe: LOCKED_TF,
         activeSymbol: state.activeSymbol,
         activeEnv: state.activeEnv,
         demoJournalCount: state.accounts.demo.journal.length,
@@ -719,7 +732,7 @@ function calcEma(values, period) {
   return ema;
 }
 
-function evaluateM1ScalpSetup(symbol, bars, currentPrice) {
+function evaluateM5ScalpSetup(symbol, bars, currentPrice) {
   const sym = normalizeSymbol(symbol);
   const spec = getSymbolSpec(sym);
   const safeBars = Array.isArray(bars) ? bars : [];
@@ -770,12 +783,12 @@ function evaluateM1ScalpSetup(symbol, bars, currentPrice) {
 
   if (isBullCandle && bodyRatio >= 0.55 && bodySize >= spec.minBodySize) {
     bullScore += 22;
-    reasons.push(`+ [${sym}] Candle M1 close bullish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
+    reasons.push(`+ [${sym}] Candle M5 close bullish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
   } else if (isBearCandle && bodyRatio >= 0.55 && bodySize >= spec.minBodySize) {
     bearScore += 22;
-    reasons.push(`+ [${sym}] Candle M1 close bearish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
+    reasons.push(`+ [${sym}] Candle M5 close bearish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
   } else {
-    reasons.push(`- [${sym}] Candle M1 terakhir doji / body kecil (kurang dorongan)`);
+    reasons.push(`- [${sym}] Candle M5 terakhir doji / body kecil (kurang dorongan)`);
   }
 
   if (lowerWick > bodySize * 1.3 && lowerWick >= spec.minWickSize && price >= cClose - spec.emaPullbackTol) {
@@ -789,10 +802,10 @@ function evaluateM1ScalpSetup(symbol, bars, currentPrice) {
 
   if (ema9 > ema21 + spec.emaGapThreshold && price >= ema9 - spec.emaPullbackTol) {
     bullScore += 20;
-    reasons.push(`+ Tren naik M1 rapi (EMA9 ${ema9.toFixed(2)} > EMA21 ${ema21.toFixed(2)})`);
+    reasons.push(`+ Tren naik M5 rapi (EMA9 ${ema9.toFixed(2)} > EMA21 ${ema21.toFixed(2)})`);
   } else if (ema9 < ema21 - spec.emaGapThreshold && price <= ema9 + spec.emaPullbackTol) {
     bearScore += 20;
-    reasons.push(`+ Tren turun M1 rapi (EMA9 ${ema9.toFixed(2)} < EMA21 ${ema21.toFixed(2)})`);
+    reasons.push(`+ Tren turun M5 rapi (EMA9 ${ema9.toFixed(2)} < EMA21 ${ema21.toFixed(2)})`);
   } else {
     reasons.push("- Harga jauh dari EMA9 atau EMA9/EMA21 saling silang");
   }
@@ -829,13 +842,13 @@ function evaluateM1ScalpSetup(symbol, bars, currentPrice) {
 
   return {
     symbol: sym,
-    timeframe: "M1",
+    timeframe: LOCKED_TF,
     score,
     decision,
-    setupType: "M1 CANDLE + STRUCTURE",
+    setupType: "M5 CANDLE + STRUCTURE",
     side,
     price: Number(price.toFixed(2)),
-    trend: side === "SELL" ? "M1 Bearish" : "M1 Bullish",
+    trend: side === "SELL" ? "M5 Bearish" : "M5 Bullish",
     sweep: nearSwingLow ? "Near Swing Low" : nearSwingHigh ? "Near Swing High" : "Candle Verified",
     reasons: reasons.slice(0, 4),
   };
@@ -858,7 +871,9 @@ function calcFloatingMetrics(acc, pos, currentPrice) {
 
 function getDailyStats(acc) {
   const today = getTodayIsoWib();
-  const todayClosed = acc.journal.filter((j) => j.date === today && j.side !== "SKIP" && Number(j.r || 0) !== 0);
+  const todayClosed = getCombinedJournal(acc, true).filter(
+    (j) => j.date === today && j.side !== "SKIP" && Number(j.r || 0) !== 0
+  );
   const dailyR = todayClosed.reduce((accSum, t) => accSum + Number(t.r || 0), 0);
   const dailyUsd = todayClosed.reduce((accSum, t) => accSum + Number(t.profitUsd || 0), 0);
   const base = Number(acc.initialBalance || acc.balance || 100);
@@ -973,7 +988,7 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
     env: acc.env,
     pair: sym,
     leg: pos.leg || "",
-    timeframe: pos.timeframe || "M1",
+    timeframe: LOCKED_TF,
     side: pos.side,
     lot,
     entry: Number(pos.entry),
@@ -999,7 +1014,7 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
   writeVpsLog(
     roundedUsd >= 0 ? "INFO" : "WARN",
     "CLOSE_POS",
-    `[${acc.env.toUpperCase()}] [${sym}] Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
+    `[${acc.env.toUpperCase()}] [${sym}] [M5] Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
     {
       id: pos.id,
       entry: pos.entry,
@@ -1093,6 +1108,7 @@ function monitorAccountPositions(acc) {
       pos.lockStatus = "ACTIVE";
     }
 
+    pos.timeframe = LOCKED_TF;
     pos.floatingUsd = Number(floatingUsd.toFixed(2));
     pos.floatingR = Number(floatingR.toFixed(2));
     stillOpen.push(pos);
@@ -1154,7 +1170,7 @@ async function dispatchToExecutor(acc, pos) {
   }
 }
 
-async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = null, customEntries = null, sourceMode = "AUTO", symbolOverride = null) {
+async function openSignalPositions(env, side, tfLabel = LOCKED_TF, scoreOverride = null, customEntries = null, sourceMode = "AUTO", symbolOverride = null) {
   const acc = getAccount(env);
   const sym = normalizeSymbol(symbolOverride || state.activeSymbol);
   const spec = getSymbolSpec(sym);
@@ -1166,7 +1182,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
       id: `skip_${Date.now()}`,
       env: acc.env,
       pair: sym,
-      timeframe: tfLabel,
+      timeframe: LOCKED_TF,
       side: "SKIP",
       lot: 0,
       entry: entryPrice,
@@ -1186,7 +1202,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
 
   const guard = checkGuards(acc, sym);
   if (guard.blocked) {
-    writeVpsLog("WARN", "GUARD_BLOCK", `[${acc.env.toUpperCase()}] [${sym}] Entry ${side} ditahan: ${guard.reason}`, { mode: sourceMode });
+    writeVpsLog("WARN", "GUARD_BLOCK", `[${acc.env.toUpperCase()}] [${sym}] [M5] Entry ${side} ditahan: ${guard.reason}`, { mode: sourceMode });
     return { ok: false, blocked: true, reason: guard.reason };
   }
 
@@ -1218,7 +1234,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
       env: acc.env,
       pair: sym,
       leg: entriesCount > 1 ? `Leg ${i}/${entriesCount}` : "Single",
-      timeframe: tfLabel,
+      timeframe: LOCKED_TF,
       side,
       lot,
       entry: Number(entryPrice.toFixed(2)),
@@ -1233,7 +1249,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
       openedAt: new Date().toISOString(),
     };
 
-    if (EXECUTION_MODE === "metaapi" && sourceMode !== "AUTO_M1_SIM") {
+    if (EXECUTION_MODE === "metaapi" && sourceMode !== "AUTO_M5_SIM") {
       try {
         const execInfo = await dispatchToExecutor(acc, pos);
         if (execInfo?.note) pos.brokerNote = execInfo.note;
@@ -1260,7 +1276,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
   state.evalBySymbol[sym] = {
     ...evalObj,
     symbol: sym,
-    timeframe: tfLabel,
+    timeframe: LOCKED_TF,
     side,
     price: entryPrice,
     score,
@@ -1268,7 +1284,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
   };
 
   saveStateToDisk(true);
-  writeVpsLog("INFO", "OPEN_POS", `[${acc.env.toUpperCase()}] [${sym}] Membuka ${created.length} posisi ${side} (${sourceMode})`, {
+  writeVpsLog("INFO", "OPEN_POS", `[${acc.env.toUpperCase()}] [${sym}] [M5] Membuka ${created.length} posisi ${side} (${sourceMode})`, {
     entry: Number(entryPrice.toFixed(2)),
     lot,
     slPips,
@@ -1295,12 +1311,12 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", symbol = "XAU
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const currentMinuteSec = Math.floor(nowSec / 60) * 60;
+  const currentM5Sec = Math.floor(nowSec / 300) * 300;
   const lastBar = bars[bars.length - 1];
 
-  if (!lastBar || lastBar.time < currentMinuteSec) {
+  if (!lastBar || lastBar.time < currentM5Sec) {
     bars.push({
-      time: currentMinuteSec,
+      time: currentM5Sec,
       open: prevPrice,
       high: Number(Math.max(prevPrice, cleanPrice).toFixed(2)),
       low: Number(Math.min(prevPrice, cleanPrice).toFixed(2)),
@@ -1313,8 +1329,8 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", symbol = "XAU
     lastBar.low = Number(Math.min(lastBar.low, cleanPrice).toFixed(2));
   }
 
-  const evalM1 = evaluateM1ScalpSetup(sym, bars, cleanPrice);
-  state.evalBySymbol[sym] = evalM1;
+  const evalM5 = evaluateM5ScalpSetup(sym, bars, cleanPrice);
+  state.evalBySymbol[sym] = evalM5;
 
   if (sym === state.activeSymbol) {
     for (const envName of ["demo", "real"]) {
@@ -1330,9 +1346,9 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", symbol = "XAU
         Date.now() - Number(acc.lastAutoSignalAt || 0) >= 45000
       ) {
         const guard = checkGuards(acc, sym);
-        if (!guard.blocked && evalM1.decision === "VALID" && evalM1.score >= MIN_AI_SCORE) {
+        if (!guard.blocked && evalM5.decision === "VALID" && evalM5.score >= MIN_AI_SCORE) {
           acc.lastAutoSignalAt = Date.now();
-          openSignalPositions(envName, evalM1.side, "M1", evalM1.score, null, "AUTO_M1", sym);
+          openSignalPositions(envName, evalM5.side, LOCKED_TF, evalM5.score, null, "AUTO_M5", sym);
         }
       }
     }
@@ -1492,7 +1508,7 @@ function resolveRequestSymbol(req, parsedUrl, body = null) {
   return normalizeSymbol(candidate);
 }
 
-function buildStateResponsePayload(env, tf = "1", symbolOverride = null, options = {}) {
+function buildStateResponsePayload(env, tf = "5", symbolOverride = null, options = {}) {
   const targetEnv = normalizeEnv(env);
   const targetSym = normalizeSymbol(symbolOverride || state.activeSymbol || "XAU/USD");
   const spec = getSymbolSpec(targetSym);
@@ -1522,6 +1538,7 @@ function buildStateResponsePayload(env, tf = "1", symbolOverride = null, options
 
   const flatState = {
     broker: "exness",
+    timeframe: LOCKED_TF,
     brokerEnv: targetEnv,
     activeEnv: state.activeEnv,
     symbol: targetSym,
@@ -1554,7 +1571,8 @@ function buildStateResponsePayload(env, tf = "1", symbolOverride = null, options
 
   return {
     ok: true,
-    tf,
+    tf: "5",
+    timeframe: LOCKED_TF,
     broker: "exness",
     env: targetEnv,
     symbol: targetSym,
@@ -1565,7 +1583,7 @@ function buildStateResponsePayload(env, tf = "1", symbolOverride = null, options
     liveFeedSource: liveFeedSourceBySymbol[targetSym] || "SIMULATION",
     livePrice: currentPrice,
     marketCondition: {
-      bias: aiEvaluation?.side === "SELL" ? "M1 Bearish / Sell" : "M1 Bullish / Buy",
+      bias: aiEvaluation?.side === "SELL" ? "M5 Bearish / Sell" : "M5 Bullish / Buy",
       session: sess.label,
       newsStatus: state.newsConfig?.enabled ? "GUARD ON" : "NONE",
     },
@@ -1648,7 +1666,7 @@ const server = http.createServer(async (req, res) => {
       const password = String(body.password || "");
       if (email === TERMINAL_EMAIL && password === TERMINAL_PASSWORD) {
         writeVpsLog("INFO", "AUTH", `Login berhasil: ${email}`);
-        return sendJson(res, 200, { ok: true, user: email });
+        return sendJson(res, 200, { ok: true, user: email, timeframe: LOCKED_TF });
       }
       writeVpsLog("WARN", "AUTH", `Percobaan login gagal: ${email || "(kosong)"}`);
       return sendJson(res, 401, { ok: false, message: "Email atau password salah" });
@@ -1662,12 +1680,12 @@ const server = http.createServer(async (req, res) => {
 
       switchActiveSymbol(nextSym, applyDefaults);
       saveStateToDisk(true);
-      writeVpsLog("INFO", "SYMBOL_SWITCH", `Simbol aktif diubah ke ${nextSym}`, {
+      writeVpsLog("INFO", "SYMBOL_SWITCH", `Simbol aktif diubah ke ${nextSym} (${LOCKED_TF})`, {
         env: targetEnv,
         price: getCurrentPrice(nextSym),
         applyDefaults,
       });
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, parsedUrl.searchParams.get("tf") || "1", nextSym));
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5", nextSym));
     }
 
     if (req.method === "POST" && pathname === "/api/broker/account") {
@@ -1689,11 +1707,10 @@ const server = http.createServer(async (req, res) => {
         balance: acc.balance,
         syncBalanceFromBroker: acc.syncBalanceFromBroker,
       });
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, parsedUrl.searchParams.get("tf") || "1"));
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
 
     if (req.method === "GET" && pathname === "/api/state") {
-      const tf = parsedUrl.searchParams.get("tf") || "1";
       const targetEnv = resolveRequestEnv(req, parsedUrl);
       const querySym = parsedUrl.searchParams.get("symbol");
       if (querySym && normalizeSymbol(querySym) !== state.activeSymbol) {
@@ -1704,7 +1721,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(
         res,
         200,
-        buildStateResponsePayload(targetEnv, tf, state.activeSymbol, {
+        buildStateResponsePayload(targetEnv, "5", state.activeSymbol, {
           date: dateParam,
           includeArchive: includeArchiveParam,
         })
@@ -1776,7 +1793,7 @@ const server = http.createServer(async (req, res) => {
         tpUsd: acc.riskConfig.quickCloseUsd,
         slPips: acc.riskConfig.slPipsDefault,
       });
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "1", activeSym));
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5", activeSym));
     }
 
     if (req.method === "POST" && pathname === "/api/mode") {
@@ -1791,7 +1808,7 @@ const server = http.createServer(async (req, res) => {
         isAutoExec: acc.isAutoExec,
         isPaused: acc.isPaused,
       });
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "1"));
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
 
     if (req.method === "POST" && pathname === "/api/trade/manual") {
@@ -1799,12 +1816,11 @@ const server = http.createServer(async (req, res) => {
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
       const targetSym = resolveRequestSymbol(req, parsedUrl, body);
       const action = String(body.action || "BUY").toUpperCase();
-      const tfLabel = String(body.timeframe || "M1").toUpperCase();
-      const result = await openSignalPositions(targetEnv, action, tfLabel, null, null, "MANUAL", targetSym);
+      const result = await openSignalPositions(targetEnv, action, LOCKED_TF, null, null, "MANUAL", targetSym);
       if (!result.ok) {
-        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", ...buildStateResponsePayload(targetEnv, "1", targetSym) });
+        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", ...buildStateResponsePayload(targetEnv, "5", targetSym) });
       }
-      return sendJson(res, 200, { ok: true, opened: result.opened, ...buildStateResponsePayload(targetEnv, "1", targetSym) });
+      return sendJson(res, 200, { ok: true, opened: result.opened, ...buildStateResponsePayload(targetEnv, "5", targetSym) });
     }
 
     if (req.method === "POST" && pathname === "/api/trade/close") {
@@ -1824,7 +1840,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         const idx = acc.openPositions.findIndex((p) => p.id === targetId);
         if (idx === -1) {
-          return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", ...buildStateResponsePayload(targetEnv, "1") });
+          return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", ...buildStateResponsePayload(targetEnv, "5") });
         }
         const [pos] = acc.openPositions.splice(idx, 1);
         const sym = normalizeSymbol(pos.pair || state.activeSymbol);
@@ -1834,7 +1850,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       saveStateToDisk(true);
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "1"));
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
 
     if (req.method === "POST" && pathname === "/api/journal/delete") {
@@ -1861,7 +1877,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         deletedId: targetId,
-        ...buildStateResponsePayload(targetEnv, "1", state.activeSymbol, {
+        ...buildStateResponsePayload(targetEnv, "5", state.activeSymbol, {
           date: body.date || "ALL",
           includeArchive: true,
         }),
@@ -1882,7 +1898,7 @@ const server = http.createServer(async (req, res) => {
         const existingArchiveIds = new Set((acc.archivedJournal || []).map((x) => String(x.id)));
         const toArchive = acc.journal
           .filter((x) => x && x.id && !existingArchiveIds.has(String(x.id)))
-          .map((x) => ({ ...x, archived: true }));
+          .map((x) => ({ ...x, timeframe: LOCKED_TF, archived: true }));
         acc.archivedJournal = [...toArchive, ...(acc.archivedJournal || [])].slice(0, 1500);
       } else if (!keepHistory) {
         acc.archivedJournal = [];
@@ -1910,7 +1926,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         message: "Saldo disetel sesuai target dan riwayat tetap tersimpan di arsip",
-        ...buildStateResponsePayload(targetEnv, "1", state.activeSymbol, {
+        ...buildStateResponsePayload(targetEnv, "5", state.activeSymbol, {
           date: "ALL",
           includeArchive: true,
         }),
@@ -1930,7 +1946,7 @@ const server = http.createServer(async (req, res) => {
           id: t.id || `bt_${targetEnv}_${Date.now()}_${idx}`,
           env: targetEnv,
           pair: sym,
-          timeframe: String(t.timeframe || "M1").toUpperCase(),
+          timeframe: LOCKED_TF,
           side: String(t.side || "BUY").toUpperCase(),
           lot: Number(t.lot || 0.01),
           entry: Number(t.entry || getCurrentPrice(sym)),
@@ -1949,7 +1965,7 @@ const server = http.createServer(async (req, res) => {
       acc.journal = replaceExisting ? normalized : [...normalized, ...acc.journal];
       saveStateToDisk(true);
       writeVpsLog("INFO", "IMPORT_BT", `[${targetEnv.toUpperCase()}] Mengimpor ${normalized.length} data backtest`, { replaceExisting });
-      return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(targetEnv, "1") });
+      return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(targetEnv, "5") });
     }
 
     if (req.method === "POST" && (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick")) {
@@ -1986,6 +2002,7 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 200, {
         ok: true,
+        timeframe: LOCKED_TF,
         broker: "exness",
         env: targetEnv,
         symbol: targetSym,
@@ -2008,6 +2025,7 @@ const server = http.createServer(async (req, res) => {
 loadStateFromDisk();
 writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
   broker: "exness",
+  timeframe: LOCKED_TF,
   stateFile: STATE_FILE_PATH,
   activeSymbol: state.activeSymbol,
   executionMode: EXECUTION_MODE,

@@ -11,6 +11,8 @@ const PORT = Number(process.env.PORT || 3000);
 const TERMINAL_EMAIL = String(process.env.TERMINAL_EMAIL || "jessicantik@gmail.com").trim().toLowerCase();
 const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicantik");
 const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
+const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
+const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
 
 function resolveStateFilePath() {
   if (process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
@@ -32,7 +34,6 @@ function resolveStateFilePath() {
     } catch {}
   }
 
-  // Cari file .json di dalam /data jika nama filenya sedikit berbeda
   for (const mountDir of ["/data", "/mnt/data"]) {
     try {
       if (fs.existsSync(mountDir) && fs.statSync(mountDir).isDirectory()) {
@@ -60,16 +61,15 @@ const STATE_FILE_PATH = resolveStateFilePath();
 const LOG_FILE_PATH = process.env.LOG_FILE_PATH || path.join(path.dirname(STATE_FILE_PATH), "terminal-events.log");
 const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
 
-const LIVE_PRICE_API_KEY = String(process.env.LIVE_PRICE_API_KEY || "").trim();
-const LIVE_PRICE_PROVIDER = String(process.env.LIVE_PRICE_PROVIDER || "twelvedata").trim().toLowerCase();
-const LIVE_POLL_INTERVAL_MS = Math.max(2500, Number(process.env.LIVE_POLL_INTERVAL_MS || 4000));
+const LIVE_PRICE_API_KEY = String(process.env.FINNHUB_API_KEY || "").trim();
+const LIVE_POLL_INTERVAL_MS = Math.max(1500, Number(process.env.LIVE_POLL_INTERVAL_MS || 2500));
 const EXECUTION_MODE = String(process.env.EXECUTION_MODE || process.env.EXECUTION || "paper").trim().toLowerCase();
 
 const SYMBOL_SPECS = {
   "XAU/USD": {
     symbol: "XAU/USD",
-    brokerSymbol: process.env.BROKER_SYMBOL_XAU || process.env.BROKER_SYMBOL || "XAUUSDc",
-    finnhubSymbol: "OANDA:XAU_USD",
+    brokerSymbol: process.env.BROKER_SYMBOL_XAU || process.env.BROKER_SYMBOL || "XAUUSDm",
+    finnhubSymbol: process.env.FINNHUB_SYMBOL_XAU || "OANDA:XAU_USD",
     defaultPrice: 3630.4,
     pipsPerPoint: 10,
     usdPerPointPerLot: 100,
@@ -87,8 +87,8 @@ const SYMBOL_SPECS = {
   },
   "BTC/USD": {
     symbol: "BTC/USD",
-    brokerSymbol: process.env.BROKER_SYMBOL_BTC || "BTCUSDc",
-    finnhubSymbol: "BINANCE:BTCUSDT",
+    brokerSymbol: process.env.BROKER_SYMBOL_BTC || "BTCUSDm",
+    finnhubSymbol: process.env.FINNHUB_SYMBOL_BTC || "BINANCE:BTCUSDT",
     defaultPrice: 96500.0,
     pipsPerPoint: 1,
     usdPerPointPerLot: 1,
@@ -172,7 +172,7 @@ function writeVpsLog(level, category, message, meta = null) {
   }
 }
 
-function createInitialBars(symbol = "BTC/USD", basePriceOverride = null, count = 80) {
+function createInitialBars(symbol = "XAU/USD", basePriceOverride = null, count = 80) {
   const spec = getSymbolSpec(symbol);
   const basePrice = Number(basePriceOverride || spec.defaultPrice);
   const nowSec = Math.floor(Date.now() / 1000);
@@ -210,9 +210,9 @@ const DEFAULT_RISK_CONFIG = {
   maxLot: 0.5,
   entriesPerSignal: 2,
   quickCloseEnabled: true,
-  quickClosePips: 50.0,
+  quickClosePips: 5.0,
   quickCloseUsd: 0.5,
-  slPipsDefault: 150.0,
+  slPipsDefault: 10.0,
   maxLossUsdPerPos: 1.5,
   rrTarget: 1.5,
   slBufferAtr: 0.15,
@@ -255,7 +255,7 @@ function createDefaultAccountState(env = "demo", baseBalance = 100) {
   };
 }
 
-function createDefaultEvaluation(symbol = "BTC/USD", priceOverride = null) {
+function createDefaultEvaluation(symbol = "XAU/USD", priceOverride = null) {
   const spec = getSymbolSpec(symbol);
   const p = Number(priceOverride || spec.defaultPrice);
   return {
@@ -271,7 +271,7 @@ function createDefaultEvaluation(symbol = "BTC/USD", priceOverride = null) {
     reasons: [
       `+ Analisa detail candle & struktur M1 (${spec.symbol})`,
       `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
-      "+ Multi-Simbol XAU/USD & BTC/USD aktif",
+      "+ Multi-Simbol XAU/USD (MT5 Bridge) & BTC/USD aktif",
     ],
   };
 }
@@ -279,7 +279,7 @@ function createDefaultEvaluation(symbol = "BTC/USD", priceOverride = null) {
 const DEFAULT_STATE = {
   broker: "exness",
   activeEnv: "demo",
-  activeSymbol: "BTC/USD",
+  activeSymbol: "XAU/USD",
   prices: {
     "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultPrice,
     "BTC/USD": SYMBOL_SPECS["BTC/USD"].defaultPrice,
@@ -300,7 +300,7 @@ const DEFAULT_STATE = {
     customStartWib: "00:00",
     customEndWib: "23:59",
     spreadGuardEnabled: true,
-    maxSpreadPips: 45.0,
+    maxSpreadPips: 3.5,
   },
   newsConfig: {
     enabled: false,
@@ -316,14 +316,32 @@ const DEFAULT_STATE = {
 
 let state = JSON.parse(JSON.stringify(DEFAULT_STATE));
 let lastMt5HeartbeatAt = { demo: 0, real: 0 };
+let lastMt5SymbolTickAt = { "XAU/USD": 0, "BTC/USD": 0 };
 let lastExternalLiveAt = { "XAU/USD": 0, "BTC/USD": 0 };
 let lastWsTickAt = { "XAU/USD": 0, "BTC/USD": 0 };
 let liveFeedSourceBySymbol = { "XAU/USD": "SIMULATION", "BTC/USD": "SIMULATION" };
+let pendingMt5Commands = { demo: [], real: [] };
 
-let tdWs = null;
-let tdPingTimer = null;
-let tdReconnectTimer = null;
+let lastDiskSaveAt = 0;
+let diskSaveTimer = null;
+let priceWs = null;
+let wsReconnectTimer = null;
 let isShuttingDown = false;
+
+function queueMt5Command(env, cmdObj) {
+  const targetEnv = normalizeEnv(env);
+  if (!Array.isArray(pendingMt5Commands[targetEnv])) {
+    pendingMt5Commands[targetEnv] = [];
+  }
+  pendingMt5Commands[targetEnv].push({
+    id: `cmd_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+    createdAt: new Date().toISOString(),
+    ...cmdObj,
+  });
+  if (pendingMt5Commands[targetEnv].length > 50) {
+    pendingMt5Commands[targetEnv] = pendingMt5Commands[targetEnv].slice(-50);
+  }
+}
 
 function getAccount(env) {
   const targetEnv = normalizeEnv(env || state.activeEnv || "demo");
@@ -440,17 +458,39 @@ function switchActiveSymbol(nextSymbol, applyRecommendedRisk = true) {
   return sym;
 }
 
-function saveStateToDisk() {
+function writeStateFileNow() {
+  lastDiskSaveAt = Date.now();
+  if (diskSaveTimer) {
+    clearTimeout(diskSaveTimer);
+    diskSaveTimer = null;
+  }
   try {
     const dir = path.dirname(STATE_FILE_PATH);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
     const tmpPath = `${STATE_FILE_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
+    fs.writeFileSync(tmpPath, JSON.stringify(state), "utf8");
     fs.renameSync(tmpPath, STATE_FILE_PATH);
   } catch (err) {
     writeVpsLog("ERROR", "STATE_DISK", "Gagal menyimpan state ke disk", { error: err.message });
+  }
+}
+
+function saveStateToDisk(forceImmediate = false) {
+  if (forceImmediate) {
+    writeStateFileNow();
+    return;
+  }
+  const elapsed = Date.now() - lastDiskSaveAt;
+  if (elapsed >= DISK_SAVE_THROTTLE_MS) {
+    writeStateFileNow();
+    return;
+  }
+  if (!diskSaveTimer) {
+    diskSaveTimer = setTimeout(() => {
+      writeStateFileNow();
+    }, Math.max(250, DISK_SAVE_THROTTLE_MS - elapsed));
   }
 }
 
@@ -527,7 +567,7 @@ function loadStateFromDisk() {
 
       const baseObj = root && typeof root === "object" ? root : parsed;
       const detectedSym = normalizeSymbol(
-        baseObj.activeSymbol || baseObj.symbol || parsed.activeSymbol || parsed.symbol || "BTC/USD"
+        baseObj.activeSymbol || baseObj.symbol || parsed.activeSymbol || parsed.symbol || "XAU/USD"
       );
       const detectedEnv = normalizeEnv(
         baseObj.activeEnv || baseObj.brokerEnv || parsed.activeEnv || parsed.brokerEnv || "demo"
@@ -563,7 +603,6 @@ function loadStateFromDisk() {
       getAccount("demo");
       getAccount("real");
 
-      // Pulihkan jurnal & posisi lama jika accounts[env].journal kosong
       if (legacyJournal.length > 0) {
         const targetAcc = getAccount(detectedEnv);
         if (!Array.isArray(targetAcc.journal) || targetAcc.journal.length === 0) {
@@ -598,7 +637,7 @@ function loadStateFromDisk() {
         realBalance: state.accounts.real.balance,
       });
     } else {
-      saveStateToDisk();
+      saveStateToDisk(true);
       writeVpsLog("INFO", "STATE_DISK", "File state baru dibuat dengan konfigurasi default", { path: STATE_FILE_PATH });
     }
   } catch (err) {
@@ -889,6 +928,10 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
     time: getNowTimeWib(),
   });
 
+  if (acc.journal.length > 500) {
+    acc.journal = acc.journal.slice(0, 500);
+  }
+
   writeVpsLog(
     roundedUsd >= 0 ? "INFO" : "WARN",
     "CLOSE_POS",
@@ -1002,7 +1045,7 @@ function monitorAllAccountsPositions() {
   const dChanged = monitorAccountPositions(getAccount("demo"));
   const rChanged = monitorAccountPositions(getAccount("real"));
   if (dChanged || rChanged) {
-    saveStateToDisk();
+    saveStateToDisk(true);
   }
 }
 
@@ -1072,7 +1115,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
       date: getTodayIsoWib(),
       time: getNowTimeWib(),
     });
-    saveStateToDisk();
+    saveStateToDisk(true);
     return { ok: true, opened: 0 };
   }
 
@@ -1136,6 +1179,17 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
 
     acc.openPositions.push(pos);
     created.push(pos);
+
+    queueMt5Command(acc.env, {
+      action: "OPEN",
+      side: pos.side,
+      symbol: sym,
+      brokerSymbol: spec.brokerSymbol,
+      lot: pos.lot,
+      slPips: pos.slPips,
+      tpPips: pos.tpPips,
+      orderId: pos.id,
+    });
   }
 
   state.evalBySymbol[sym] = {
@@ -1148,7 +1202,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
     decision: score >= MIN_AI_SCORE ? "VALID" : "CAUTION",
   };
 
-  saveStateToDisk();
+  saveStateToDisk(true);
   writeVpsLog("INFO", "OPEN_POS", `[${acc.env.toUpperCase()}] [${sym}] Membuka ${created.length} posisi ${side} (${sourceMode})`, {
     entry: Number(entryPrice.toFixed(2)),
     lot,
@@ -1160,7 +1214,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
   return { ok: true, opened: created.length, positions: created };
 }
 
-function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS", symbol = "BTC/USD") {
+function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", symbol = "XAU/USD") {
   const sym = normalizeSymbol(symbol);
   const numericPrice = Number(newPrice);
   if (!Number.isFinite(numericPrice) || numericPrice <= 10) return;
@@ -1200,8 +1254,10 @@ function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS", symbol = "BT
   if (sym === state.activeSymbol) {
     for (const envName of ["demo", "real"]) {
       const acc = getAccount(envName);
+      const mt5SymRecent = Date.now() - (lastMt5SymbolTickAt[sym] || 0) < 10000;
       const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
       if (
+        !mt5SymRecent &&
         !mt5Recent &&
         acc.isAutoExec &&
         !acc.isPaused &&
@@ -1218,46 +1274,48 @@ function applyIncomingPrice(newPrice, sourceName = "TWELVEDATA_WS", symbol = "BT
   }
 
   monitorAllAccountsPositions();
+  saveStateToDisk(false);
 }
 
-function connectTwelveDataWebSocket() {
+function mapProviderSymbolToInternal(rawSymbol) {
+  const clean = String(rawSymbol || "").trim().toUpperCase();
+  if (clean.includes("BTC") || clean === SYMBOL_SPECS["BTC/USD"].finnhubSymbol.toUpperCase()) {
+    return "BTC/USD";
+  }
+  if (clean.includes("XAU") || clean.includes("GOLD") || clean === SYMBOL_SPECS["XAU/USD"].finnhubSymbol.toUpperCase()) {
+    return "XAU/USD";
+  }
+  return normalizeSymbol(clean);
+}
+
+function connectRealtimePriceWebSocket() {
   if (!LIVE_PRICE_API_KEY || isShuttingDown) return;
   if (typeof globalThis.WebSocket !== "function") {
-    writeVpsLog("WARN", "TD_WS", "Native WebSocket tidak tersedia di runtime ini, mengandalkan REST feed");
+    writeVpsLog("WARN", "PRICE_WS", "Native WebSocket tidak tersedia di runtime ini, mengandalkan MT5 feed");
     return;
   }
 
-  if (tdWs) {
-    try { tdWs.close(); } catch {}
-    tdWs = null;
-  }
-  if (tdPingTimer) {
-    clearInterval(tdPingTimer);
-    tdPingTimer = null;
+  if (priceWs) {
+    try { priceWs.close(); } catch {}
+    priceWs = null;
   }
 
-  const wsUrl = `wss://ws.twelvedata.com/v1/quotes/price?apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
-  writeVpsLog("INFO", "TD_WS", "Menghubungkan ke Twelve Data Real-Time WebSocket (XAU/USD & BTC/USD)...");
+  const wsUrl = `wss://ws.finnhub.io?token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
+  const fhXau = SYMBOL_SPECS["XAU/USD"].finnhubSymbol;
+  const fhBtc = SYMBOL_SPECS["BTC/USD"].finnhubSymbol;
+
+  writeVpsLog("INFO", "PRICE_WS", `Menghubungkan ke Finnhub Real-Time WebSocket (${fhXau} & ${fhBtc})...`);
 
   const ws = new globalThis.WebSocket(wsUrl);
-  tdWs = ws;
+  priceWs = ws;
 
   ws.addEventListener("open", () => {
-    writeVpsLog("INFO", "TD_WS", "Terhubung ke Twelve Data WebSocket, subscribe XAU/USD, BTC/USD");
+    writeVpsLog("INFO", "PRICE_WS", "WebSocket terhubung, mengirim subscribe simbol...");
     try {
-      ws.send(JSON.stringify({
-        action: "subscribe",
-        params: { symbols: "XAU/USD,BTC/USD" },
-      }));
-    } catch {}
-
-    tdPingTimer = setInterval(() => {
-      if (ws.readyState === 1) {
-        try {
-          ws.send(JSON.stringify({ action: "heartbeat" }));
-        } catch {}
+      for (const subSym of [fhXau, fhBtc]) {
+        ws.send(JSON.stringify({ type: "subscribe", symbol: subSym }));
       }
-    }, 8000);
+    } catch {}
   });
 
   ws.addEventListener("message", (event) => {
@@ -1267,57 +1325,64 @@ function connectTwelveDataWebSocket() {
     try {
       const rawText = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
       const msg = JSON.parse(rawText);
-      if (msg.event === "price" && msg.price !== undefined && !Number.isNaN(Number(msg.price))) {
-        const sym = normalizeSymbol(msg.symbol || state.activeSymbol);
-        lastWsTickAt[sym] = Date.now();
-        applyIncomingPrice(Number(msg.price), "TWELVEDATA_WS", sym);
+
+      if (msg.type === "trade" && Array.isArray(msg.data) && msg.data.length > 0) {
+        const latestBySym = {};
+        for (const tick of msg.data) {
+          if (tick && tick.p !== undefined && !Number.isNaN(Number(tick.p))) {
+            const sym = mapProviderSymbolToInternal(tick.s);
+            const tickTime = Number(tick.t || 0);
+            if (!latestBySym[sym] || tickTime >= latestBySym[sym].t) {
+              latestBySym[sym] = { price: Number(tick.p), t: tickTime };
+            }
+          }
+        }
+        for (const [sym, info] of Object.entries(latestBySym)) {
+          if (Date.now() - (lastMt5SymbolTickAt[sym] || 0) < 10000) continue;
+          lastWsTickAt[sym] = Date.now();
+          applyIncomingPrice(info.price, "FINNHUB_WS", sym);
+        }
       }
     } catch (err) {
-      writeVpsLog("ERROR", "TD_WS", "Gagal parse pesan WebSocket Twelve Data", { error: err.message });
+      writeVpsLog("ERROR", "PRICE_WS", "Gagal parse pesan WebSocket harga", { error: err.message });
     }
   });
 
   ws.addEventListener("close", (event) => {
-    if (tdPingTimer) {
-      clearInterval(tdPingTimer);
-      tdPingTimer = null;
-    }
     if (!isShuttingDown) {
-      writeVpsLog("WARN", "TD_WS", `WebSocket tertutup (${event?.code || 0}), reconnect dalam 3 detik`);
-      tdReconnectTimer = setTimeout(connectTwelveDataWebSocket, 3000);
+      writeVpsLog("WARN", "PRICE_WS", `WebSocket tertutup (${event?.code || 0}), reconnect dalam 2 detik`);
+      wsReconnectTimer = setTimeout(connectRealtimePriceWebSocket, 2000);
     }
   });
 
   ws.addEventListener("error", () => {
-    writeVpsLog("WARN", "TD_WS", "Koneksi WebSocket Twelve Data menemui kendala");
+    writeVpsLog("WARN", "PRICE_WS", "Koneksi WebSocket menemui kendala");
   });
 }
 
-async function fetchTwelveDataRestBackup() {
+async function fetchRealtimeRestBackup() {
   if (!LIVE_PRICE_API_KEY) return;
   const activeAcc = getAccount(state.activeEnv);
   if (activeAcc.isPaused) return;
 
   const sym = normalizeSymbol(state.activeSymbol);
+  if (Date.now() - (lastMt5SymbolTickAt[sym] || 0) < 10000) return;
+
   const spec = getSymbolSpec(sym);
-  if (Date.now() - (lastWsTickAt[sym] || 0) < 3500) return;
+  if (Date.now() - (lastWsTickAt[sym] || 0) < 1500) return;
 
   try {
-    const endpoint =
-      LIVE_PRICE_PROVIDER === "finnhub"
-        ? `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(spec.finnhubSymbol)}&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`
-        : `https://api.twelvedata.com/price?symbol=${encodeURIComponent(sym)}&apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
-
+    const endpoint = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(spec.finnhubSymbol)}&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
     const res = await fetch(endpoint);
     if (!res.ok) return;
     const data = await res.json();
-    const rawPrice = LIVE_PRICE_PROVIDER === "finnhub" ? data?.c : data?.price;
+    const rawPrice = data?.c;
 
-    if (rawPrice !== undefined && !Number.isNaN(Number(rawPrice))) {
-      applyIncomingPrice(Number(rawPrice), "TWELVEDATA_REST", sym);
+    if (rawPrice !== undefined && Number(rawPrice) > 0 && !Number.isNaN(Number(rawPrice))) {
+      applyIncomingPrice(Number(rawPrice), "FINNHUB_REST", sym);
     }
   } catch (err) {
-    writeVpsLog("ERROR", "TD_REST", `Gagal mengambil harga REST ${sym}`, { error: err.message });
+    writeVpsLog("ERROR", "PRICE_REST", `Gagal mengambil harga REST ${sym}`, { error: err.message });
   }
 }
 
@@ -1327,10 +1392,11 @@ function advanceMarketTick() {
 
   for (const sym of ["XAU/USD", "BTC/USD"]) {
     const spec = getSymbolSpec(sym);
+    const mt5SymRecent = Date.now() - (lastMt5SymbolTickAt[sym] || 0) < 10000;
     const mt5Recent = Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000 && sym === state.activeSymbol;
     const freshExternalTick = Date.now() - (lastExternalLiveAt[sym] || 0) < 4000;
 
-    if (!mt5Recent && !freshExternalTick) {
+    if (!mt5SymRecent && !mt5Recent && !freshExternalTick) {
       const prevPrice = getCurrentPrice(sym);
       const microStep = Math.sin(Date.now() / 1600) * (spec.simStep * 0.6) + (Math.random() - 0.5) * spec.simStep;
       const nextPrice = Number(Math.max(10, prevPrice + microStep).toFixed(2));
@@ -1357,13 +1423,13 @@ function resolveRequestSymbol(req, parsedUrl, body = null) {
     parsedUrl.searchParams.get("symbol") ||
     req.headers["x-symbol"] ||
     state.activeSymbol ||
-    "BTC/USD";
+    "XAU/USD";
   return normalizeSymbol(candidate);
 }
 
 function buildStateResponsePayload(env, tf = "1", symbolOverride = null) {
   const targetEnv = normalizeEnv(env);
-  const targetSym = normalizeSymbol(symbolOverride || state.activeSymbol || "BTC/USD");
+  const targetSym = normalizeSymbol(symbolOverride || state.activeSymbol || "XAU/USD");
   const spec = getSymbolSpec(targetSym);
   const acc = getAccount(targetEnv);
   const sess = getSessionStatusWib(targetSym);
@@ -1372,8 +1438,10 @@ function buildStateResponsePayload(env, tf = "1", symbolOverride = null) {
   const aiEvaluation = getSymbolEval(targetSym);
   const currentSpreadPips = Number(acc.spreadBySymbol?.[targetSym] ?? spec.defaultSpreadPips);
 
-  const mt5Connected = Date.now() - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
-  const isLiveFeedActive = mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - (lastExternalLiveAt[targetSym] || 0) < 15000);
+  const mt5SymConnected = Date.now() - (lastMt5SymbolTickAt[targetSym] || 0) < 12000;
+  const mt5Connected = mt5SymConnected || Date.now() - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
+  const isLiveFeedActive =
+    mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - (lastExternalLiveAt[targetSym] || 0) < 15000);
 
   const flatState = {
     broker: "exness",
@@ -1398,7 +1466,7 @@ function buildStateResponsePayload(env, tf = "1", symbolOverride = null) {
     newsConfig: state.newsConfig,
     aiEvaluation,
     openPositions: acc.openPositions,
-    journal: acc.journal,
+    journal: Array.isArray(acc.journal) ? acc.journal.slice(0, 150) : [],
     livePrice: currentPrice,
   };
 
@@ -1429,7 +1497,7 @@ function sendJson(res, statusCode, payload) {
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env, X-Symbol",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env, X-Symbol, X-Bridge-Token",
   });
   res.end(JSON.stringify(payload));
 }
@@ -1475,7 +1543,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env, X-Symbol",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env, X-Symbol, X-Bridge-Token",
     });
     res.end();
     return;
@@ -1511,7 +1579,7 @@ const server = http.createServer(async (req, res) => {
       const applyDefaults = body.applyRecommendedRisk !== false;
 
       switchActiveSymbol(nextSym, applyDefaults);
-      saveStateToDisk();
+      saveStateToDisk(true);
       writeVpsLog("INFO", "SYMBOL_SWITCH", `Simbol aktif diubah ke ${nextSym}`, {
         env: targetEnv,
         price: getCurrentPrice(nextSym),
@@ -1534,7 +1602,7 @@ const server = http.createServer(async (req, res) => {
         applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
       }
 
-      saveStateToDisk();
+      saveStateToDisk(true);
       writeVpsLog("INFO", "BROKER_ENV", `Akun Exness aktif diubah ke ${targetEnv.toUpperCase()}`, {
         balance: acc.balance,
         syncBalanceFromBroker: acc.syncBalanceFromBroker,
@@ -1604,7 +1672,7 @@ const server = http.createServer(async (req, res) => {
         acc.spreadBySymbol[activeSym] = Number(body.currentSpreadPips);
       }
 
-      saveStateToDisk();
+      saveStateToDisk(true);
       writeVpsLog("INFO", "SETTINGS", `[${targetEnv.toUpperCase()}] [${activeSym}] Konfigurasi disimpan`, {
         initialBalance: acc.initialBalance,
         balance: acc.balance,
@@ -1621,7 +1689,7 @@ const server = http.createServer(async (req, res) => {
 
       if (typeof body.isAutoExec === "boolean") acc.isAutoExec = body.isAutoExec;
       if (typeof body.isPaused === "boolean") acc.isPaused = body.isPaused;
-      saveStateToDisk();
+      saveStateToDisk(true);
       writeVpsLog("INFO", "MODE", `[${targetEnv.toUpperCase()}] Mode eksekusi diubah`, {
         isAutoExec: acc.isAutoExec,
         isPaused: acc.isPaused,
@@ -1668,7 +1736,7 @@ const server = http.createServer(async (req, res) => {
         closeSinglePositionToJournal(acc, pos, currentPrice, pips, floatingUsd, "MANUAL_CLOSE");
       }
 
-      saveStateToDisk();
+      saveStateToDisk(true);
       return sendJson(res, 200, buildStateResponsePayload(targetEnv, "1"));
     }
 
@@ -1681,7 +1749,7 @@ const server = http.createServer(async (req, res) => {
       acc.openPositions = [];
       acc.balance = initBal;
       acc.equity = initBal;
-      saveStateToDisk();
+      saveStateToDisk(true);
       writeVpsLog("WARN", "JOURNAL_RESET", `[${targetEnv.toUpperCase()}] Jurnal dan posisi aktif direset`, { balance: initBal });
       return sendJson(res, 200, { ok: true, message: "Jurnal dan posisi berhasil direset", ...buildStateResponsePayload(targetEnv, "1") });
     }
@@ -1715,17 +1783,26 @@ const server = http.createServer(async (req, res) => {
       });
 
       acc.journal = replaceExisting ? normalized : [...normalized, ...acc.journal];
-      saveStateToDisk();
+      saveStateToDisk(true);
       writeVpsLog("INFO", "IMPORT_BT", `[${targetEnv.toUpperCase()}] Mengimpor ${normalized.length} data backtest`, { replaceExisting });
       return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(targetEnv, "1") });
     }
 
     if (req.method === "POST" && (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick")) {
       const body = await readJsonBody(req);
+
+      if (MT5_BRIDGE_TOKEN) {
+        const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
+        if (incomingToken !== MT5_BRIDGE_TOKEN) {
+          return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
+        }
+      }
+
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
       const targetSym = resolveRequestSymbol(req, parsedUrl, body);
       const acc = getAccount(targetEnv);
       lastMt5HeartbeatAt[targetEnv] = Date.now();
+      lastMt5SymbolTickAt[targetSym] = Date.now();
 
       if (body.spreadPips !== undefined && !Number.isNaN(Number(body.spreadPips))) {
         acc.spreadBySymbol[targetSym] = Number(body.spreadPips);
@@ -1734,21 +1811,26 @@ const server = http.createServer(async (req, res) => {
         applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
       }
       if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
-        applyIncomingPrice(Number(body.price), `EXNESS_MT5_${targetEnv.toUpperCase()}`, targetSym);
+        const feedLabel = String(body.source || (targetSym === "XAU/USD" ? "MT5_XAU_LIVE" : `MT5_${targetEnv.toUpperCase()}`)).trim();
+        applyIncomingPrice(Number(body.price), feedLabel, targetSym);
       } else {
         monitorAllAccountsPositions();
       }
-      saveStateToDisk();
+
+      const queuedCommands = Array.isArray(pendingMt5Commands[targetEnv]) ? [...pendingMt5Commands[targetEnv]] : [];
+      pendingMt5Commands[targetEnv] = [];
 
       return sendJson(res, 200, {
         ok: true,
         broker: "exness",
         env: targetEnv,
         symbol: targetSym,
+        feedSource: liveFeedSourceBySymbol[targetSym],
         balance: acc.balance,
         equity: acc.equity,
         livePrice: getCurrentPrice(targetSym),
         aiEvaluation: getSymbolEval(targetSym),
+        commands: queuedCommands,
       });
     }
 
@@ -1771,18 +1853,18 @@ writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
 });
 
 if (LIVE_PRICE_API_KEY) {
-  connectTwelveDataWebSocket();
-  fetchTwelveDataRestBackup();
-  setInterval(fetchTwelveDataRestBackup, LIVE_POLL_INTERVAL_MS);
+  connectRealtimePriceWebSocket();
+  fetchRealtimeRestBackup();
+  setInterval(fetchRealtimeRestBackup, LIVE_POLL_INTERVAL_MS);
 }
 setInterval(advanceMarketTick, 800);
 
 process.on("SIGTERM", () => {
   isShuttingDown = true;
-  if (tdPingTimer) clearInterval(tdPingTimer);
-  if (tdReconnectTimer) clearTimeout(tdReconnectTimer);
-  if (tdWs) {
-    try { tdWs.close(); } catch {}
+  saveStateToDisk(true);
+  if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+  if (priceWs) {
+    try { priceWs.close(); } catch {}
   }
 });
 

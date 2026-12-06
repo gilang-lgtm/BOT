@@ -182,7 +182,7 @@ function createInitialBars(symbol = "XAU/USD", basePriceOverride = null, count =
 
   for (let i = count - 1; i >= 0; i--) {
     const time = currentMinuteSec - i * 60;
-    const drift = (Math.sin(i * 0.35) * spec.simDrift) + ((Math.cos(i * 0.17) - 0.35) * (spec.simDrift * 0.55));
+    const drift = Math.sin(i * 0.35) * spec.simDrift + (Math.cos(i * 0.17) - 0.35) * (spec.simDrift * 0.55);
     const wickPad = spec.simDrift * 0.32;
     const open = Number(price.toFixed(2));
     const close = Number((open + drift).toFixed(2));
@@ -236,6 +236,11 @@ function createDefaultAccountState(env = "demo", baseBalance = 100) {
     initialBalance: baseBalance,
     balance: baseBalance,
     equity: baseBalance,
+    balanceAnchor: {
+      date: null,
+      balance: baseBalance,
+      updatedAt: null,
+    },
     spreadBySymbol: {
       "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultSpreadPips,
       "BTC/USD": SYMBOL_SPECS["BTC/USD"].defaultSpreadPips,
@@ -251,6 +256,7 @@ function createDefaultAccountState(env = "demo", baseBalance = 100) {
     riskConfig: { ...DEFAULT_RISK_CONFIG },
     openPositions: [],
     journal: [],
+    archivedJournal: [],
     lastAutoSignalAt: 0,
   };
 }
@@ -358,6 +364,13 @@ function getAccount(env) {
   acc.env = targetEnv;
   acc.broker = "exness";
   acc.riskConfig = { ...DEFAULT_RISK_CONFIG, ...(acc.riskConfig || {}) };
+  if (!acc.balanceAnchor || typeof acc.balanceAnchor !== "object") {
+    acc.balanceAnchor = {
+      date: null,
+      balance: Number(acc.balance ?? 100),
+      updatedAt: null,
+    };
+  }
   if (!acc.spreadBySymbol || typeof acc.spreadBySymbol !== "object") {
     acc.spreadBySymbol = {
       "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultSpreadPips,
@@ -376,7 +389,50 @@ function getAccount(env) {
   }
   if (!Array.isArray(acc.openPositions)) acc.openPositions = [];
   if (!Array.isArray(acc.journal)) acc.journal = [];
+  if (!Array.isArray(acc.archivedJournal)) acc.archivedJournal = [];
   return acc;
+}
+
+function getCombinedJournal(acc, includeArchive = true) {
+  const active = Array.isArray(acc.journal) ? acc.journal : [];
+  const archived = includeArchive && Array.isArray(acc.archivedJournal) ? acc.archivedJournal : [];
+  const byId = new Map();
+  for (const item of [...active, ...archived]) {
+    if (!item || typeof item !== "object") continue;
+    const key = String(item.id || `${item.date || ""}_${item.time || ""}_${item.side || ""}_${item.entry || ""}`);
+    if (!byId.has(key)) {
+      byId.set(key, item);
+    }
+  }
+  return Array.from(byId.values());
+}
+
+function getAvailableJournalDates(acc) {
+  const all = getCombinedJournal(acc, true);
+  const dates = new Set();
+  for (const item of all) {
+    const d = String(item?.date || "").trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      dates.add(d);
+    }
+  }
+  return Array.from(dates).sort((a, b) => b.localeCompare(a));
+}
+
+function computeBalanceForDate(acc, targetDate) {
+  const currentBal = Number(acc.balance ?? 0);
+  if (!targetDate || targetDate === "ALL") {
+    return Number(currentBal.toFixed(2));
+  }
+  const allTrades = getCombinedJournal(acc, true).filter(
+    (t) => String(t.date || "") === targetDate && t.side !== "SKIP"
+  );
+  const dayNetUsd = allTrades.reduce((sum, t) => sum + Number(t.profitUsd || 0), 0);
+  const anchorBal =
+    acc.balanceAnchor && acc.balanceAnchor.date === targetDate && Number.isFinite(Number(acc.balanceAnchor.balance))
+      ? Number(acc.balanceAnchor.balance)
+      : currentBal;
+  return Number((anchorBal + dayNetUsd).toFixed(2));
 }
 
 function getCurrentPrice(symbol) {
@@ -522,6 +578,7 @@ function normalizeLegacyTradeItem(item, fallbackEnv = "demo", fallbackSymbol = "
     closeReason: item.closeReason || item.status || "HISTORY",
     date: dateStr,
     time: timeStr,
+    archived: Boolean(item.archived),
   };
 }
 
@@ -529,10 +586,12 @@ function extractLegacyJournalAndPositions(parsed) {
   const root = parsed && typeof parsed.state === "object" && parsed.state !== null ? parsed.state : parsed;
   const legacyTradeSources = [
     root?.journal,
+    root?.archivedJournal,
     root?.trades,
     root?.history,
     root?.closedTrades,
     parsed?.journal,
+    parsed?.archivedJournal,
     parsed?.trades,
     parsed?.history,
     parsed?.data?.journal,
@@ -606,7 +665,10 @@ function loadStateFromDisk() {
       if (legacyJournal.length > 0) {
         const targetAcc = getAccount(detectedEnv);
         if (!Array.isArray(targetAcc.journal) || targetAcc.journal.length === 0) {
-          targetAcc.journal = legacyJournal;
+          targetAcc.journal = legacyJournal.filter((x) => !x.archived);
+        }
+        if (!Array.isArray(targetAcc.archivedJournal) || targetAcc.archivedJournal.length === 0) {
+          targetAcc.archivedJournal = legacyJournal.filter((x) => x.archived);
         }
         if (baseObj.balance !== undefined && !Number.isNaN(Number(baseObj.balance))) {
           targetAcc.balance = Number(baseObj.balance);
@@ -632,9 +694,8 @@ function loadStateFromDisk() {
         activeSymbol: state.activeSymbol,
         activeEnv: state.activeEnv,
         demoJournalCount: state.accounts.demo.journal.length,
-        realJournalCount: state.accounts.real.journal.length,
+        demoArchivedCount: state.accounts.demo.archivedJournal.length,
         demoBalance: state.accounts.demo.balance,
-        realBalance: state.accounts.real.balance,
       });
     } else {
       saveStateToDisk(true);
@@ -926,9 +987,12 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
     closeReason: reasonLabel,
     date: getTodayIsoWib(),
     time: getNowTimeWib(),
+    archived: false,
   });
 
   if (acc.journal.length > 500) {
+    const overflow = acc.journal.slice(500).map((item) => ({ ...item, archived: true }));
+    acc.archivedJournal = [...overflow, ...(acc.archivedJournal || [])].slice(0, 1500);
     acc.journal = acc.journal.slice(0, 500);
   }
 
@@ -1114,6 +1178,7 @@ async function openSignalPositions(env, side, tfLabel = "M1", scoreOverride = nu
       profitUsd: 0,
       date: getTodayIsoWib(),
       time: getNowTimeWib(),
+      archived: false,
     });
     saveStateToDisk(true);
     return { ok: true, opened: 0 };
@@ -1427,7 +1492,7 @@ function resolveRequestSymbol(req, parsedUrl, body = null) {
   return normalizeSymbol(candidate);
 }
 
-function buildStateResponsePayload(env, tf = "1", symbolOverride = null) {
+function buildStateResponsePayload(env, tf = "1", symbolOverride = null, options = {}) {
   const targetEnv = normalizeEnv(env);
   const targetSym = normalizeSymbol(symbolOverride || state.activeSymbol || "XAU/USD");
   const spec = getSymbolSpec(targetSym);
@@ -1437,6 +1502,18 @@ function buildStateResponsePayload(env, tf = "1", symbolOverride = null) {
   const bars = getSymbolBars(targetSym);
   const aiEvaluation = getSymbolEval(targetSym);
   const currentSpreadPips = Number(acc.spreadBySymbol?.[targetSym] ?? spec.defaultSpreadPips);
+
+  const filterDate = String(options.date || "ALL").trim();
+  const includeArchive = options.includeArchive !== false;
+
+  const availableDates = getAvailableJournalDates(acc);
+  const combinedJournal = getCombinedJournal(acc, includeArchive);
+  const filteredJournal =
+    filterDate && filterDate !== "ALL"
+      ? combinedJournal.filter((row) => String(row.date || "") === filterDate)
+      : combinedJournal;
+
+  const displayedBalance = computeBalanceForDate(acc, filterDate);
 
   const mt5SymConnected = Date.now() - (lastMt5SymbolTickAt[targetSym] || 0) < 12000;
   const mt5Connected = mt5SymConnected || Date.now() - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
@@ -1457,8 +1534,13 @@ function buildStateResponsePayload(env, tf = "1", symbolOverride = null) {
     isPaused: acc.isPaused,
     syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
     initialBalance: acc.initialBalance,
-    balance: acc.balance,
-    equity: acc.equity ?? acc.balance,
+    balance: displayedBalance,
+    actualBalance: acc.balance,
+    equity: acc.equity ?? displayedBalance,
+    selectedDate: filterDate || "ALL",
+    availableDates,
+    archivedCount: Array.isArray(acc.archivedJournal) ? acc.archivedJournal.length : 0,
+    totalHistoryCount: getCombinedJournal(acc, true).length,
     currentSpreadPips,
     brokerAccount: acc.brokerAccount,
     riskConfig: acc.riskConfig,
@@ -1466,7 +1548,7 @@ function buildStateResponsePayload(env, tf = "1", symbolOverride = null) {
     newsConfig: state.newsConfig,
     aiEvaluation,
     openPositions: acc.openPositions,
-    journal: Array.isArray(acc.journal) ? acc.journal.slice(0, 150) : [],
+    journal: filteredJournal.slice(0, 200),
     livePrice: currentPrice,
   };
 
@@ -1617,7 +1699,16 @@ const server = http.createServer(async (req, res) => {
       if (querySym && normalizeSymbol(querySym) !== state.activeSymbol) {
         switchActiveSymbol(querySym, false);
       }
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, tf, state.activeSymbol));
+      const dateParam = parsedUrl.searchParams.get("date") || "ALL";
+      const includeArchiveParam = parsedUrl.searchParams.get("includeArchive") !== "0";
+      return sendJson(
+        res,
+        200,
+        buildStateResponsePayload(targetEnv, tf, state.activeSymbol, {
+          date: dateParam,
+          includeArchive: includeArchiveParam,
+        })
+      );
     }
 
     if (req.method === "GET" && pathname === "/api/logs") {
@@ -1659,13 +1750,19 @@ const server = http.createServer(async (req, res) => {
         acc.brokerAccount.syncBalanceFromBroker = body.syncBalanceFromBroker;
       }
       if (body.initialBalance !== undefined && !Number.isNaN(Number(body.initialBalance))) {
-        const nextInit = Math.max(1, Number(body.initialBalance));
+        const nextInit = Math.max(0, Number(body.initialBalance));
         acc.initialBalance = nextInit;
         const totalClosedUsd = (acc.journal || [])
           .filter((j) => j.side !== "SKIP")
           .reduce((sum, j) => sum + Number(j.profitUsd || 0), 0);
         if (body.rebaseBalanceToInitial || acc.syncBalanceFromBroker === false || Math.abs(acc.balance - nextInit) > nextInit * 20) {
           acc.balance = Number((nextInit + totalClosedUsd).toFixed(2));
+          acc.equity = acc.balance;
+          acc.balanceAnchor = {
+            date: getTodayIsoWib(),
+            balance: acc.balance,
+            updatedAt: new Date().toISOString(),
+          };
         }
       }
       if (body.currentSpreadPips !== undefined && !Number.isNaN(Number(body.currentSpreadPips))) {
@@ -1740,18 +1837,84 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, buildStateResponsePayload(targetEnv, "1"));
     }
 
+    if (req.method === "POST" && pathname === "/api/journal/delete") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      const targetId = String(body.id || "").trim();
+
+      if (!targetId) {
+        return sendJson(res, 400, { ok: false, message: "ID transaksi wajib diisi" });
+      }
+
+      const beforeActive = acc.journal.length;
+      const beforeArchive = acc.archivedJournal.length;
+      acc.journal = acc.journal.filter((row) => String(row.id) !== targetId);
+      acc.archivedJournal = acc.archivedJournal.filter((row) => String(row.id) !== targetId);
+
+      if (acc.journal.length === beforeActive && acc.archivedJournal.length === beforeArchive) {
+        return sendJson(res, 404, { ok: false, message: "Transaksi tidak ditemukan" });
+      }
+
+      saveStateToDisk(true);
+      writeVpsLog("INFO", "JOURNAL_DELETE", `[${targetEnv.toUpperCase()}] Menghapus transaksi ${targetId}`);
+      return sendJson(res, 200, {
+        ok: true,
+        deletedId: targetId,
+        ...buildStateResponsePayload(targetEnv, "1", state.activeSymbol, {
+          date: body.date || "ALL",
+          includeArchive: true,
+        }),
+      });
+    }
+
     if (req.method === "POST" && pathname === "/api/journal/reset") {
       const body = await readJsonBody(req);
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
       const acc = getAccount(targetEnv);
-      const initBal = Number(acc.initialBalance || 100);
-      acc.journal = [];
+      const keepHistory = body.keepHistory !== false;
+      const targetBalance =
+        body.setBalance !== undefined && !Number.isNaN(Number(body.setBalance))
+          ? Math.max(0, Number(body.setBalance))
+          : Number(acc.initialBalance || 100);
+
+      if (keepHistory && Array.isArray(acc.journal) && acc.journal.length > 0) {
+        const existingArchiveIds = new Set((acc.archivedJournal || []).map((x) => String(x.id)));
+        const toArchive = acc.journal
+          .filter((x) => x && x.id && !existingArchiveIds.has(String(x.id)))
+          .map((x) => ({ ...x, archived: true }));
+        acc.archivedJournal = [...toArchive, ...(acc.archivedJournal || [])].slice(0, 1500);
+      } else if (!keepHistory) {
+        acc.archivedJournal = [];
+      }
+
+      const cleanBalance = Number(targetBalance.toFixed(2));
+      acc.initialBalance = cleanBalance;
+      acc.balance = cleanBalance;
+      acc.equity = cleanBalance;
       acc.openPositions = [];
-      acc.balance = initBal;
-      acc.equity = initBal;
+      acc.journal = [];
+      acc.balanceAnchor = {
+        date: getTodayIsoWib(),
+        balance: cleanBalance,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (acc.brokerAccount) {
+        acc.brokerAccount.balance = cleanBalance;
+        acc.brokerAccount.equity = cleanBalance;
+      }
+
       saveStateToDisk(true);
-      writeVpsLog("WARN", "JOURNAL_RESET", `[${targetEnv.toUpperCase()}] Jurnal dan posisi aktif direset`, { balance: initBal });
-      return sendJson(res, 200, { ok: true, message: "Jurnal dan posisi berhasil direset", ...buildStateResponsePayload(targetEnv, "1") });
+      writeVpsLog("WARN", "JOURNAL_RESET", `[${targetEnv.toUpperCase()}] Saldo di-set ke ${cleanBalance} (arsip=${acc.archivedJournal.length})`);
+      return sendJson(res, 200, {
+        ok: true,
+        message: "Saldo disetel sesuai target dan riwayat tetap tersimpan di arsip",
+        ...buildStateResponsePayload(targetEnv, "1", state.activeSymbol, {
+          date: "ALL",
+          includeArchive: true,
+        }),
+      });
     }
 
     if (req.method === "POST" && pathname === "/api/import-backtest") {
@@ -1779,6 +1942,7 @@ const server = http.createServer(async (req, res) => {
           profitUsd: Number(t.profitUsd ?? 0),
           date: t.date || getTodayIsoWib(),
           time: t.time || getNowTimeWib(),
+          archived: false,
         };
       });
 

@@ -14,6 +14,7 @@ const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
 const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
 const LOCKED_TF = "M5";
+const FOCUSED_SYMBOL = "XAU/USD";
 
 function resolveStateFilePath() {
   if (process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
@@ -66,55 +67,32 @@ const LIVE_PRICE_API_KEY = String(process.env.FINNHUB_API_KEY || "").trim();
 const LIVE_POLL_INTERVAL_MS = Math.max(1500, Number(process.env.LIVE_POLL_INTERVAL_MS || 2500));
 const EXECUTION_MODE = String(process.env.EXECUTION_MODE || process.env.EXECUTION || "paper").trim().toLowerCase();
 
-const SYMBOL_SPECS = {
-  "XAU/USD": {
-    symbol: "XAU/USD",
-    brokerSymbol: process.env.BROKER_SYMBOL_XAU || process.env.BROKER_SYMBOL || "XAUUSDm",
-    finnhubSymbol: process.env.FINNHUB_SYMBOL_XAU || "OANDA:XAU_USD",
-    defaultPrice: 3630.4,
-    pipsPerPoint: 10,
-    usdPerPointPerLot: 100,
-    defaultSpreadPips: 1.8,
-    defaultSlPips: 10.0,
-    defaultQuickClosePips: 5.0,
-    maxSpreadPips: 3.5,
-    emaGapThreshold: 0.06,
-    emaPullbackTol: 0.15,
-    swingNearTol: 0.15,
-    minBodySize: 0.15,
-    minWickSize: 0.25,
-    simDrift: 1.1,
-    simStep: 0.08,
-  },
-  "BTC/USD": {
-    symbol: "BTC/USD",
-    brokerSymbol: process.env.BROKER_SYMBOL_BTC || "BTCUSDm",
-    finnhubSymbol: process.env.FINNHUB_SYMBOL_BTC || "BINANCE:BTCUSDT",
-    defaultPrice: 96500.0,
-    pipsPerPoint: 1,
-    usdPerPointPerLot: 1,
-    defaultSpreadPips: 18.0,
-    defaultSlPips: 150.0,
-    defaultQuickClosePips: 50.0,
-    maxSpreadPips: 45.0,
-    emaGapThreshold: 12.0,
-    emaPullbackTol: 25.0,
-    swingNearTol: 25.0,
-    minBodySize: 18.0,
-    minWickSize: 25.0,
-    simDrift: 45.0,
-    simStep: 14.0,
-  },
+const XAU_SPEC = {
+  symbol: FOCUSED_SYMBOL,
+  brokerSymbol: process.env.BROKER_SYMBOL_XAU || process.env.BROKER_SYMBOL || "XAUUSDm",
+  finnhubSymbol: process.env.FINNHUB_SYMBOL_XAU || "OANDA:XAU_USD",
+  defaultPrice: 3630.4,
+  pipsPerPoint: 10,
+  usdPerPointPerLot: 100,
+  defaultSpreadPips: 1.8,
+  defaultSlPips: 10.0,
+  defaultQuickClosePips: 5.0,
+  maxSpreadPips: 3.5,
+  emaGapThreshold: 0.06,
+  emaPullbackTol: 0.15,
+  swingNearTol: 0.15,
+  minBodySize: 0.15,
+  minWickSize: 0.25,
+  simDrift: 1.1,
+  simStep: 0.08,
 };
 
-function normalizeSymbol(rawSymbol) {
-  const val = String(rawSymbol || "").trim().toUpperCase().replace(/[^A-Z0-9/]/g, "");
-  if (val.includes("BTC")) return "BTC/USD";
-  return "XAU/USD";
+function normalizeSymbol() {
+  return FOCUSED_SYMBOL;
 }
 
-function getSymbolSpec(symbol) {
-  return SYMBOL_SPECS[normalizeSymbol(symbol)];
+function getSymbolSpec() {
+  return XAU_SPEC;
 }
 
 function normalizeEnv(rawEnv) {
@@ -173,8 +151,8 @@ function writeVpsLog(level, category, message, meta = null) {
   }
 }
 
-function createInitialBars(symbol = "XAU/USD", basePriceOverride = null, count = 80) {
-  const spec = getSymbolSpec(symbol);
+function createInitialBars(basePriceOverride = null, count = 80) {
+  const spec = XAU_SPEC;
   const basePrice = Number(basePriceOverride || spec.defaultPrice);
   const nowSec = Math.floor(Date.now() / 1000);
   const currentM5Sec = Math.floor(nowSec / 300) * 300;
@@ -195,11 +173,11 @@ function createInitialBars(symbol = "XAU/USD", basePriceOverride = null, count =
   return bars;
 }
 
-function ensureBarsCurrentTime(symbol, bars, fallbackPrice) {
+function ensureBarsCurrentTime(bars, fallbackPrice) {
   const nowSec = Math.floor(Date.now() / 1000);
   const lastBar = Array.isArray(bars) && bars.length > 0 ? bars[bars.length - 1] : null;
   if (!lastBar || Math.abs(nowSec - Number(lastBar.time || 0)) > 1800) {
-    return createInitialBars(symbol, fallbackPrice, 80);
+    return createInitialBars(fallbackPrice, 80);
   }
   return bars;
 }
@@ -231,6 +209,7 @@ function createDefaultAccountState(env = "demo", baseBalance = 100) {
   return {
     broker: "exness",
     env,
+    symbol: FOCUSED_SYMBOL,
     timeframe: LOCKED_TF,
     isAutoExec: true,
     isPaused: false,
@@ -243,13 +222,14 @@ function createDefaultAccountState(env = "demo", baseBalance = 100) {
       balance: baseBalance,
       updatedAt: null,
     },
+    currentSpreadPips: XAU_SPEC.defaultSpreadPips,
     spreadBySymbol: {
-      "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultSpreadPips,
-      "BTC/USD": SYMBOL_SPECS["BTC/USD"].defaultSpreadPips,
+      [FOCUSED_SYMBOL]: XAU_SPEC.defaultSpreadPips,
     },
     brokerAccount: {
       broker: "exness",
       env,
+      symbol: FOCUSED_SYMBOL,
       balance: baseBalance,
       equity: baseBalance,
       syncBalanceFromBroker: true,
@@ -263,11 +243,10 @@ function createDefaultAccountState(env = "demo", baseBalance = 100) {
   };
 }
 
-function createDefaultEvaluation(symbol = "XAU/USD", priceOverride = null) {
-  const spec = getSymbolSpec(symbol);
-  const p = Number(priceOverride || spec.defaultPrice);
+function createDefaultEvaluation(priceOverride = null) {
+  const p = Number(priceOverride || XAU_SPEC.defaultPrice);
   return {
-    symbol: spec.symbol,
+    symbol: FOCUSED_SYMBOL,
     timeframe: LOCKED_TF,
     score: 65,
     decision: "VALID",
@@ -277,9 +256,9 @@ function createDefaultEvaluation(symbol = "XAU/USD", priceOverride = null) {
     trend: "M5 Bullish",
     sweep: "Candle Verified",
     reasons: [
-      `+ Analisa detail candle & struktur M5 (${spec.symbol})`,
+      `+ Analisa detail candle & struktur M5 (${FOCUSED_SYMBOL})`,
       `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
-      "+ Multi-Simbol XAU/USD (MT5 Bridge) & BTC/USD aktif",
+      "+ Fokus penuh XAU/USD (MT5 Bridge & Feed Aktif)",
     ],
   };
 }
@@ -288,18 +267,18 @@ const DEFAULT_STATE = {
   broker: "exness",
   timeframe: LOCKED_TF,
   activeEnv: "demo",
-  activeSymbol: "XAU/USD",
+  activeSymbol: FOCUSED_SYMBOL,
+  price: XAU_SPEC.defaultPrice,
   prices: {
-    "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultPrice,
-    "BTC/USD": SYMBOL_SPECS["BTC/USD"].defaultPrice,
+    [FOCUSED_SYMBOL]: XAU_SPEC.defaultPrice,
   },
+  bars: createInitialBars(XAU_SPEC.defaultPrice, 80),
   barsBySymbol: {
-    "XAU/USD": createInitialBars("XAU/USD", SYMBOL_SPECS["XAU/USD"].defaultPrice, 80),
-    "BTC/USD": createInitialBars("BTC/USD", SYMBOL_SPECS["BTC/USD"].defaultPrice, 80),
+    [FOCUSED_SYMBOL]: createInitialBars(XAU_SPEC.defaultPrice, 80),
   },
+  aiEvaluation: createDefaultEvaluation(XAU_SPEC.defaultPrice),
   evalBySymbol: {
-    "XAU/USD": createDefaultEvaluation("XAU/USD"),
-    "BTC/USD": createDefaultEvaluation("BTC/USD"),
+    [FOCUSED_SYMBOL]: createDefaultEvaluation(XAU_SPEC.defaultPrice),
   },
   sessionConfig: {
     enabled: false,
@@ -309,7 +288,7 @@ const DEFAULT_STATE = {
     customStartWib: "00:00",
     customEndWib: "23:59",
     spreadGuardEnabled: true,
-    maxSpreadPips: 3.5,
+    maxSpreadPips: XAU_SPEC.maxSpreadPips,
   },
   newsConfig: {
     enabled: false,
@@ -325,10 +304,10 @@ const DEFAULT_STATE = {
 
 let state = JSON.parse(JSON.stringify(DEFAULT_STATE));
 let lastMt5HeartbeatAt = { demo: 0, real: 0 };
-let lastMt5SymbolTickAt = { "XAU/USD": 0, "BTC/USD": 0 };
-let lastExternalLiveAt = { "XAU/USD": 0, "BTC/USD": 0 };
-let lastWsTickAt = { "XAU/USD": 0, "BTC/USD": 0 };
-let liveFeedSourceBySymbol = { "XAU/USD": "SIMULATION", "BTC/USD": "SIMULATION" };
+let lastMt5SymbolTickAt = 0;
+let lastExternalLiveAt = 0;
+let lastWsTickAt = 0;
+let liveFeedSource = "SIMULATION";
 let pendingMt5Commands = { demo: [], real: [] };
 
 let lastDiskSaveAt = 0;
@@ -345,6 +324,8 @@ function queueMt5Command(env, cmdObj) {
   pendingMt5Commands[targetEnv].push({
     id: `cmd_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     createdAt: new Date().toISOString(),
+    symbol: FOCUSED_SYMBOL,
+    brokerSymbol: XAU_SPEC.brokerSymbol,
     timeframe: LOCKED_TF,
     ...cmdObj,
   });
@@ -367,6 +348,7 @@ function getAccount(env) {
   const acc = state.accounts[targetEnv];
   acc.env = targetEnv;
   acc.broker = "exness";
+  acc.symbol = FOCUSED_SYMBOL;
   acc.timeframe = LOCKED_TF;
   acc.riskConfig = { ...DEFAULT_RISK_CONFIG, ...(acc.riskConfig || {}) };
   if (!acc.balanceAnchor || typeof acc.balanceAnchor !== "object") {
@@ -376,16 +358,17 @@ function getAccount(env) {
       updatedAt: null,
     };
   }
-  if (!acc.spreadBySymbol || typeof acc.spreadBySymbol !== "object") {
-    acc.spreadBySymbol = {
-      "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultSpreadPips,
-      "BTC/USD": SYMBOL_SPECS["BTC/USD"].defaultSpreadPips,
-    };
-  }
+  const spreadVal = Number(
+    acc.currentSpreadPips ?? acc.spreadBySymbol?.[FOCUSED_SYMBOL] ?? XAU_SPEC.defaultSpreadPips
+  );
+  acc.currentSpreadPips = spreadVal;
+  acc.spreadBySymbol = { [FOCUSED_SYMBOL]: spreadVal };
+
   if (!acc.brokerAccount || typeof acc.brokerAccount !== "object") {
     acc.brokerAccount = {
       broker: "exness",
       env: targetEnv,
+      symbol: FOCUSED_SYMBOL,
       balance: Number(acc.balance ?? 100),
       equity: Number(acc.equity ?? acc.balance ?? 100),
       syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
@@ -406,7 +389,12 @@ function getCombinedJournal(acc, includeArchive = true) {
     if (!item || typeof item !== "object") continue;
     const key = String(item.id || `${item.date || ""}_${item.time || ""}_${item.side || ""}_${item.entry || ""}`);
     if (!byId.has(key)) {
-      byId.set(key, { ...item, id: key, timeframe: LOCKED_TF });
+      byId.set(key, {
+        ...item,
+        id: key,
+        pair: FOCUSED_SYMBOL,
+        timeframe: LOCKED_TF,
+      });
     }
   }
   return Array.from(byId.values()).sort((a, b) => {
@@ -444,38 +432,31 @@ function computeBalanceForDate(acc, targetDate) {
   return Number((anchorBal + dayNetUsd).toFixed(2));
 }
 
-function getCurrentPrice(symbol) {
-  const sym = normalizeSymbol(symbol);
-  const spec = getSymbolSpec(sym);
-  if (!state.prices || typeof state.prices !== "object") {
-    state.prices = {
-      "XAU/USD": SYMBOL_SPECS["XAU/USD"].defaultPrice,
-      "BTC/USD": SYMBOL_SPECS["BTC/USD"].defaultPrice,
-    };
-  }
-  const p = Number(state.prices[sym]);
-  return Number.isFinite(p) && p > 0 ? p : spec.defaultPrice;
+function getCurrentPrice() {
+  const raw = state.price ?? state.prices?.[FOCUSED_SYMBOL] ?? XAU_SPEC.defaultPrice;
+  const p = Number(raw);
+  return Number.isFinite(p) && p > 10 ? p : XAU_SPEC.defaultPrice;
 }
 
-function getSymbolBars(symbol) {
-  const sym = normalizeSymbol(symbol);
-  if (!state.barsBySymbol || typeof state.barsBySymbol !== "object") {
-    state.barsBySymbol = {};
-  }
-  state.barsBySymbol[sym] = ensureBarsCurrentTime(sym, state.barsBySymbol[sym], getCurrentPrice(sym));
-  return state.barsBySymbol[sym];
+function getSymbolBars() {
+  const existing = state.barsBySymbol?.[FOCUSED_SYMBOL] || state.bars;
+  const current = ensureBarsCurrentTime(existing, getCurrentPrice());
+  state.bars = current;
+  state.barsBySymbol = { [FOCUSED_SYMBOL]: current };
+  return current;
 }
 
-function getSymbolEval(symbol) {
-  const sym = normalizeSymbol(symbol);
-  if (!state.evalBySymbol || typeof state.evalBySymbol !== "object") {
-    state.evalBySymbol = {};
-  }
-  if (!state.evalBySymbol[sym]) {
-    state.evalBySymbol[sym] = createDefaultEvaluation(sym, getCurrentPrice(sym));
-  }
-  state.evalBySymbol[sym].timeframe = LOCKED_TF;
-  return state.evalBySymbol[sym];
+function getSymbolEval() {
+  const existing = state.evalBySymbol?.[FOCUSED_SYMBOL] || state.aiEvaluation;
+  const evalObj = {
+    ...createDefaultEvaluation(getCurrentPrice()),
+    ...(existing && typeof existing === "object" ? existing : {}),
+    symbol: FOCUSED_SYMBOL,
+    timeframe: LOCKED_TF,
+  };
+  state.aiEvaluation = evalObj;
+  state.evalBySymbol = { [FOCUSED_SYMBOL]: evalObj };
+  return evalObj;
 }
 
 function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
@@ -491,6 +472,7 @@ function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
     ...(acc.brokerAccount || {}),
     broker: "exness",
     env: acc.env,
+    symbol: FOCUSED_SYMBOL,
     balance: Number(numBal.toFixed(2)),
     equity: Number(numEq.toFixed(2)),
     syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
@@ -503,26 +485,6 @@ function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
     acc.balance = Number(numBal.toFixed(2));
     acc.initialBalance = Number(numBal.toFixed(2));
   }
-}
-
-function switchActiveSymbol(nextSymbol, applyRecommendedRisk = true) {
-  const sym = normalizeSymbol(nextSymbol);
-  const spec = getSymbolSpec(sym);
-  state.activeSymbol = sym;
-  state.timeframe = LOCKED_TF;
-
-  if (applyRecommendedRisk) {
-    for (const envName of ["demo", "real"]) {
-      const acc = getAccount(envName);
-      acc.riskConfig.slPipsDefault = spec.defaultSlPips;
-      acc.riskConfig.quickClosePips = spec.defaultQuickClosePips;
-    }
-    state.sessionConfig.maxSpreadPips = spec.maxSpreadPips;
-  }
-
-  getSymbolBars(sym);
-  getSymbolEval(sym);
-  return sym;
 }
 
 function writeStateFileNow() {
@@ -561,25 +523,24 @@ function saveStateToDisk(forceImmediate = false) {
   }
 }
 
-function normalizeLegacyTradeItem(item, fallbackEnv = "demo", fallbackSymbol = "XAU/USD", idx = 0) {
+function normalizeLegacyTradeItem(item, fallbackEnv = "demo", idx = 0) {
   if (!item || typeof item !== "object") return null;
   const rawDate = String(item.date || item.closedDate || item.createdAt || "").trim();
   const isoMatch = rawDate.match(/(\d{4}-\d{2}-\d{2})/);
   const dateStr = isoMatch ? isoMatch[1] : getTodayIsoWib();
   const timeMatch = rawDate.match(/(\d{2}:\d{2})/);
   const timeStr = String(item.time || (timeMatch ? timeMatch[1] : getNowTimeWib())).slice(0, 5);
-  const sym = normalizeSymbol(item.pair || item.symbol || fallbackSymbol);
 
   return {
     id: String(item.id || item.ticket || `hist_${fallbackEnv}_${Date.now()}_${idx}`),
     env: normalizeEnv(item.env || fallbackEnv),
-    pair: sym,
+    pair: FOCUSED_SYMBOL,
     leg: item.leg || "Single",
     timeframe: LOCKED_TF,
     side: String(item.side || item.action || item.type || "BUY").toUpperCase(),
     lot: Number(item.lot ?? item.volume ?? 0.01),
-    entry: Number(item.entry ?? item.openPrice ?? item.price ?? getSymbolSpec(sym).defaultPrice),
-    closePrice: Number(item.closePrice ?? item.exitPrice ?? item.entry ?? getSymbolSpec(sym).defaultPrice),
+    entry: Number(item.entry ?? item.openPrice ?? item.price ?? XAU_SPEC.defaultPrice),
+    closePrice: Number(item.closePrice ?? item.exitPrice ?? item.entry ?? XAU_SPEC.defaultPrice),
     slPips: Number(item.slPips ?? 10),
     tpPips: Number(item.tpPips ?? 15),
     pips: Number(item.pips ?? 0),
@@ -611,7 +572,7 @@ function extractLegacyJournalAndPositions(parsed) {
   const legacyJournal = [];
   for (const arr of legacyTradeSources) {
     arr.forEach((item, idx) => {
-      const norm = normalizeLegacyTradeItem(item, "demo", "XAU/USD", idx);
+      const norm = normalizeLegacyTradeItem(item, "demo", idx);
       if (norm) legacyJournal.push(norm);
     });
   }
@@ -636,31 +597,28 @@ function loadStateFromDisk() {
       const { legacyJournal, legacyOpenPositions, root } = extractLegacyJournalAndPositions(parsed);
 
       const baseObj = root && typeof root === "object" ? root : parsed;
-      const detectedSym = normalizeSymbol(
-        baseObj.activeSymbol || baseObj.symbol || parsed.activeSymbol || parsed.symbol || "XAU/USD"
-      );
       const detectedEnv = normalizeEnv(
         baseObj.activeEnv || baseObj.brokerEnv || parsed.activeEnv || parsed.brokerEnv || "demo"
       );
+      const savedPrice = Number(
+        baseObj.price ?? baseObj.prices?.[FOCUSED_SYMBOL] ?? parsed.price ?? XAU_SPEC.defaultPrice
+      );
+      const cleanPrice = Number.isFinite(savedPrice) && savedPrice > 10 ? savedPrice : XAU_SPEC.defaultPrice;
+      const savedBars =
+        baseObj.barsBySymbol?.[FOCUSED_SYMBOL] || baseObj.bars || DEFAULT_STATE.bars;
 
       state = {
         ...JSON.parse(JSON.stringify(DEFAULT_STATE)),
         ...baseObj,
         timeframe: LOCKED_TF,
         activeEnv: detectedEnv,
-        activeSymbol: detectedSym,
-        prices: {
-          ...DEFAULT_STATE.prices,
-          ...(baseObj.prices || parsed.prices || {}),
-        },
-        barsBySymbol: {
-          "XAU/USD": baseObj.barsBySymbol?.["XAU/USD"] || baseObj.bars || DEFAULT_STATE.barsBySymbol["XAU/USD"],
-          "BTC/USD": baseObj.barsBySymbol?.["BTC/USD"] || DEFAULT_STATE.barsBySymbol["BTC/USD"],
-        },
-        evalBySymbol: {
-          "XAU/USD": baseObj.evalBySymbol?.["XAU/USD"] || DEFAULT_STATE.evalBySymbol["XAU/USD"],
-          "BTC/USD": baseObj.evalBySymbol?.["BTC/USD"] || DEFAULT_STATE.evalBySymbol["BTC/USD"],
-        },
+        activeSymbol: FOCUSED_SYMBOL,
+        price: cleanPrice,
+        prices: { [FOCUSED_SYMBOL]: cleanPrice },
+        bars: savedBars,
+        barsBySymbol: { [FOCUSED_SYMBOL]: savedBars },
+        aiEvaluation: createDefaultEvaluation(cleanPrice),
+        evalBySymbol: { [FOCUSED_SYMBOL]: createDefaultEvaluation(cleanPrice) },
         sessionConfig: {
           ...DEFAULT_STATE.sessionConfig,
           ...(baseObj.sessionConfig || parsed.sessionConfig || {}),
@@ -698,21 +656,22 @@ function loadStateFromDisk() {
         }
       }
 
-      getSymbolBars("XAU/USD");
-      getSymbolBars("BTC/USD");
+      getSymbolBars();
+      getSymbolEval();
 
-      writeVpsLog("INFO", "STATE_DISK", "State berhasil dimuat dari disk", {
+      writeVpsLog("INFO", "STATE_DISK", "State XAU/USD (M5) dimuat dari disk", {
         path: STATE_FILE_PATH,
+        symbol: FOCUSED_SYMBOL,
         timeframe: LOCKED_TF,
-        activeSymbol: state.activeSymbol,
         activeEnv: state.activeEnv,
+        price: state.price,
         demoJournalCount: state.accounts.demo.journal.length,
         demoArchivedCount: state.accounts.demo.archivedJournal.length,
         demoBalance: state.accounts.demo.balance,
       });
     } else {
       saveStateToDisk(true);
-      writeVpsLog("INFO", "STATE_DISK", "File state baru dibuat dengan konfigurasi default", { path: STATE_FILE_PATH });
+      writeVpsLog("INFO", "STATE_DISK", "File state baru dibuat untuk XAU/USD (M5)", { path: STATE_FILE_PATH });
     }
   } catch (err) {
     writeVpsLog("ERROR", "STATE_DISK", "Gagal memuat state dari disk, memakai default", {
@@ -732,9 +691,8 @@ function calcEma(values, period) {
   return ema;
 }
 
-function evaluateM5ScalpSetup(symbol, bars, currentPrice) {
-  const sym = normalizeSymbol(symbol);
-  const spec = getSymbolSpec(sym);
+function evaluateM5ScalpSetup(bars, currentPrice) {
+  const spec = XAU_SPEC;
   const safeBars = Array.isArray(bars) ? bars : [];
   const price = Number(currentPrice);
   const closes = safeBars.map((b) => Number(b.close));
@@ -783,12 +741,12 @@ function evaluateM5ScalpSetup(symbol, bars, currentPrice) {
 
   if (isBullCandle && bodyRatio >= 0.55 && bodySize >= spec.minBodySize) {
     bullScore += 22;
-    reasons.push(`+ [${sym}] Candle M5 close bullish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
+    reasons.push(`+ [XAU/USD] Candle M5 close bullish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
   } else if (isBearCandle && bodyRatio >= 0.55 && bodySize >= spec.minBodySize) {
     bearScore += 22;
-    reasons.push(`+ [${sym}] Candle M5 close bearish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
+    reasons.push(`+ [XAU/USD] Candle M5 close bearish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
   } else {
-    reasons.push(`- [${sym}] Candle M5 terakhir doji / body kecil (kurang dorongan)`);
+    reasons.push("- [XAU/USD] Candle M5 terakhir doji / body kecil (kurang dorongan)");
   }
 
   if (lowerWick > bodySize * 1.3 && lowerWick >= spec.minWickSize && price >= cClose - spec.emaPullbackTol) {
@@ -841,7 +799,7 @@ function evaluateM5ScalpSetup(symbol, bars, currentPrice) {
   const decision = score >= MIN_AI_SCORE ? "VALID" : "SKIP";
 
   return {
-    symbol: sym,
+    symbol: FOCUSED_SYMBOL,
     timeframe: LOCKED_TF,
     score,
     decision,
@@ -855,8 +813,7 @@ function evaluateM5ScalpSetup(symbol, bars, currentPrice) {
 }
 
 function calcFloatingMetrics(acc, pos, currentPrice) {
-  const sym = normalizeSymbol(pos.pair || state.activeSymbol);
-  const spec = getSymbolSpec(sym);
+  const spec = XAU_SPEC;
   const entry = Number(pos.entry);
   const lot = Number(pos.lot || 0.01);
   const diffPoints = pos.side === "BUY" ? currentPrice - entry : entry - currentPrice;
@@ -887,11 +844,7 @@ function getDailyStats(acc) {
   return { dailyR, dailyPct, consecLosses };
 }
 
-function getSessionStatusWib(symbol) {
-  const sym = normalizeSymbol(symbol);
-  if (sym === "BTC/USD") {
-    return { ok: true, label: "Crypto 24/7" };
-  }
+function getSessionStatusWib() {
   const cfg = state.sessionConfig;
   if (!cfg.enabled) return { ok: true, label: "24H Open" };
 
@@ -917,8 +870,7 @@ function getSessionStatusWib(symbol) {
   return { ok: false, label: `Closed (${wibTime} WIB)` };
 }
 
-function checkGuards(acc, symbol) {
-  const sym = normalizeSymbol(symbol);
+function checkGuards(acc) {
   const rCfg = acc.riskConfig;
   const sCfg = state.sessionConfig;
   const { dailyR, dailyPct, consecLosses } = getDailyStats(acc);
@@ -938,12 +890,12 @@ function checkGuards(acc, symbol) {
     }
   }
 
-  const spreadPips = Number(acc.spreadBySymbol?.[sym] ?? getSymbolSpec(sym).defaultSpreadPips);
-  if (sCfg.spreadGuardEnabled && spreadPips > Number(sCfg.maxSpreadPips || getSymbolSpec(sym).maxSpreadPips)) {
-    return { blocked: true, reason: `Spread ${sym} Tinggi (${spreadPips}p > ${sCfg.maxSpreadPips}p)` };
+  const spreadPips = Number(acc.currentSpreadPips ?? XAU_SPEC.defaultSpreadPips);
+  if (sCfg.spreadGuardEnabled && spreadPips > Number(sCfg.maxSpreadPips || XAU_SPEC.maxSpreadPips)) {
+    return { blocked: true, reason: `Spread XAU/USD Tinggi (${spreadPips}p > ${sCfg.maxSpreadPips}p)` };
   }
 
-  const sess = getSessionStatusWib(sym);
+  const sess = getSessionStatusWib();
   if (!sess.ok) {
     return { blocked: true, reason: `Sesi Tutup (${sess.label})` };
   }
@@ -951,9 +903,8 @@ function checkGuards(acc, symbol) {
   return { blocked: false, reason: "" };
 }
 
-function computeLot(acc, symbol, slPips) {
-  const sym = normalizeSymbol(symbol);
-  const spec = getSymbolSpec(sym);
+function computeLot(acc, slPips) {
+  const spec = XAU_SPEC;
   const cfg = acc.riskConfig;
   if (cfg.lotMode === "fixed_lot") {
     return Number(Math.max(0.01, Number(cfg.fixedLot || 0.01)).toFixed(2));
@@ -967,8 +918,7 @@ function computeLot(acc, symbol, slPips) {
 }
 
 function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, reasonLabel) {
-  const sym = normalizeSymbol(pos.pair || state.activeSymbol);
-  const spec = getSymbolSpec(sym);
+  const spec = XAU_SPEC;
   const lot = Number(pos.lot || 0.01);
   const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || spec.defaultSlPips));
   const slPoints = slPips / spec.pipsPerPoint;
@@ -986,7 +936,7 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
   acc.journal.unshift({
     id: pos.id,
     env: acc.env,
-    pair: sym,
+    pair: FOCUSED_SYMBOL,
     leg: pos.leg || "",
     timeframe: LOCKED_TF,
     side: pos.side,
@@ -996,7 +946,7 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
     slPips,
     tpPips: Number(pos.tpPips || 15),
     pips: Number(pips.toFixed(1)),
-    score: Number(pos.score || getSymbolEval(sym).score || 75),
+    score: Number(pos.score || getSymbolEval().score || 75),
     r: realizedR,
     profitUsd: roundedUsd,
     closeReason: reasonLabel,
@@ -1014,7 +964,7 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
   writeVpsLog(
     roundedUsd >= 0 ? "INFO" : "WARN",
     "CLOSE_POS",
-    `[${acc.env.toUpperCase()}] [${sym}] [M5] Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
+    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
     {
       id: pos.id,
       entry: pos.entry,
@@ -1028,6 +978,8 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
 }
 
 function monitorAccountPositions(acc) {
+  const spec = XAU_SPEC;
+  const currentPrice = getCurrentPrice();
   const cfg = acc.riskConfig || {};
   const quickCloseEnabled = cfg.quickCloseEnabled !== false;
   const targetUsdPerSinglePos = Number(cfg.quickCloseUsd ?? 0.5);
@@ -1041,10 +993,6 @@ function monitorAccountPositions(acc) {
   const stillOpen = [];
 
   for (const pos of acc.openPositions) {
-    const sym = normalizeSymbol(pos.pair || state.activeSymbol);
-    const spec = getSymbolSpec(sym);
-    const currentPrice = getCurrentPrice(sym);
-
     const { pips, floatingUsd, floatingR } = calcFloatingMetrics(acc, pos, currentPrice);
     const entry = Number(pos.entry);
     const slPips = Math.max(0.5, Number(pos.slPips || cfg.slPipsDefault || spec.defaultSlPips));
@@ -1108,6 +1056,7 @@ function monitorAccountPositions(acc) {
       pos.lockStatus = "ACTIVE";
     }
 
+    pos.pair = FOCUSED_SYMBOL;
     pos.timeframe = LOCKED_TF;
     pos.floatingUsd = Number(floatingUsd.toFixed(2));
     pos.floatingR = Number(floatingR.toFixed(2));
@@ -1131,8 +1080,6 @@ function monitorAllAccountsPositions() {
 
 async function dispatchToExecutor(acc, pos) {
   if (EXECUTION_MODE !== "metaapi") return null;
-  const sym = normalizeSymbol(pos.pair || state.activeSymbol);
-  const spec = getSymbolSpec(sym);
 
   const prevAccountId = process.env.METAAPI_ACCOUNT_ID;
   const prevLotSize = process.env.LOT_SIZE;
@@ -1145,21 +1092,20 @@ async function dispatchToExecutor(acc, pos) {
 
   if (envSpecificAccountId) process.env.METAAPI_ACCOUNT_ID = envSpecificAccountId;
   process.env.LOT_SIZE = String(pos.lot);
-  process.env.BROKER_SYMBOL = spec.brokerSymbol;
+  process.env.BROKER_SYMBOL = XAU_SPEC.brokerSymbol;
 
   try {
     const exec = makeExecutor("metaapi");
-    const res = await exec.open({
+    return await exec.open({
       id: pos.id,
       env: acc.env,
       lot: pos.lot,
-      pair: sym,
+      pair: FOCUSED_SYMBOL,
       side: pos.side,
       entry: pos.entry,
       sl: pos.slCurrent,
       tp1: pos.tp,
     });
-    return res;
   } finally {
     if (prevAccountId !== undefined) process.env.METAAPI_ACCOUNT_ID = prevAccountId;
     else delete process.env.METAAPI_ACCOUNT_ID;
@@ -1170,18 +1116,17 @@ async function dispatchToExecutor(acc, pos) {
   }
 }
 
-async function openSignalPositions(env, side, tfLabel = LOCKED_TF, scoreOverride = null, customEntries = null, sourceMode = "AUTO", symbolOverride = null) {
+async function openSignalPositions(env, side, scoreOverride = null, customEntries = null, sourceMode = "AUTO") {
   const acc = getAccount(env);
-  const sym = normalizeSymbol(symbolOverride || state.activeSymbol);
-  const spec = getSymbolSpec(sym);
-  const evalObj = getSymbolEval(sym);
-  const entryPrice = getCurrentPrice(sym);
+  const spec = XAU_SPEC;
+  const evalObj = getSymbolEval();
+  const entryPrice = getCurrentPrice();
 
   if (side === "SKIP") {
     acc.journal.unshift({
       id: `skip_${Date.now()}`,
       env: acc.env,
-      pair: sym,
+      pair: FOCUSED_SYMBOL,
       timeframe: LOCKED_TF,
       side: "SKIP",
       lot: 0,
@@ -1200,9 +1145,9 @@ async function openSignalPositions(env, side, tfLabel = LOCKED_TF, scoreOverride
     return { ok: true, opened: 0 };
   }
 
-  const guard = checkGuards(acc, sym);
+  const guard = checkGuards(acc);
   if (guard.blocked) {
-    writeVpsLog("WARN", "GUARD_BLOCK", `[${acc.env.toUpperCase()}] [${sym}] [M5] Entry ${side} ditahan: ${guard.reason}`, { mode: sourceMode });
+    writeVpsLog("WARN", "GUARD_BLOCK", `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Entry ${side} ditahan: ${guard.reason}`, { mode: sourceMode });
     return { ok: false, blocked: true, reason: guard.reason };
   }
 
@@ -1219,7 +1164,7 @@ async function openSignalPositions(env, side, tfLabel = LOCKED_TF, scoreOverride
   );
   const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? spec.defaultSlPips));
   const tpPips = Number((slPips * Number(cfg.rrTarget || 1.5)).toFixed(1));
-  const lot = computeLot(acc, sym, slPips);
+  const lot = computeLot(acc, slPips);
   const score = Number(scoreOverride ?? evalObj.score ?? 75);
 
   const slDelta = slPips / spec.pipsPerPoint;
@@ -1230,9 +1175,9 @@ async function openSignalPositions(env, side, tfLabel = LOCKED_TF, scoreOverride
   const created = [];
   for (let i = 1; i <= entriesCount; i++) {
     const pos = {
-      id: `pos_${acc.env}_${sym.replace("/", "")}_${Date.now()}_${i}_${Math.floor(Math.random() * 1000)}`,
+      id: `pos_${acc.env}_XAUUSD_${Date.now()}_${i}_${Math.floor(Math.random() * 1000)}`,
       env: acc.env,
-      pair: sym,
+      pair: FOCUSED_SYMBOL,
       leg: entriesCount > 1 ? `Leg ${i}/${entriesCount}` : "Single",
       timeframe: LOCKED_TF,
       side,
@@ -1254,7 +1199,7 @@ async function openSignalPositions(env, side, tfLabel = LOCKED_TF, scoreOverride
         const execInfo = await dispatchToExecutor(acc, pos);
         if (execInfo?.note) pos.brokerNote = execInfo.note;
       } catch (err) {
-        writeVpsLog("ERROR", "EXECUTOR", `Gagal kirim order ke MetaApi (${acc.env} ${sym}): ${err.message}`);
+        writeVpsLog("ERROR", "EXECUTOR", `Gagal kirim order ke MetaApi (${acc.env} XAU/USD): ${err.message}`);
       }
     }
 
@@ -1264,7 +1209,7 @@ async function openSignalPositions(env, side, tfLabel = LOCKED_TF, scoreOverride
     queueMt5Command(acc.env, {
       action: "OPEN",
       side: pos.side,
-      symbol: sym,
+      symbol: FOCUSED_SYMBOL,
       brokerSymbol: spec.brokerSymbol,
       lot: pos.lot,
       slPips: pos.slPips,
@@ -1273,41 +1218,42 @@ async function openSignalPositions(env, side, tfLabel = LOCKED_TF, scoreOverride
     });
   }
 
-  state.evalBySymbol[sym] = {
+  state.aiEvaluation = {
     ...evalObj,
-    symbol: sym,
+    symbol: FOCUSED_SYMBOL,
     timeframe: LOCKED_TF,
     side,
     price: entryPrice,
     score,
     decision: score >= MIN_AI_SCORE ? "VALID" : "CAUTION",
   };
+  state.evalBySymbol = { [FOCUSED_SYMBOL]: state.aiEvaluation };
 
   saveStateToDisk(true);
-  writeVpsLog("INFO", "OPEN_POS", `[${acc.env.toUpperCase()}] [${sym}] [M5] Membuka ${created.length} posisi ${side} (${sourceMode})`, {
+  writeVpsLog("INFO", "OPEN_POS", `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Membuka ${created.length} posisi ${side} (${sourceMode})`, {
     entry: Number(entryPrice.toFixed(2)),
     lot,
     slPips,
     tpPips,
     score,
-    feed: liveFeedSourceBySymbol[sym],
+    feed: liveFeedSource,
   });
   return { ok: true, opened: created.length, positions: created };
 }
 
-function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", symbol = "XAU/USD") {
-  const sym = normalizeSymbol(symbol);
+function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE") {
   const numericPrice = Number(newPrice);
   if (!Number.isFinite(numericPrice) || numericPrice <= 10) return;
 
-  const bars = getSymbolBars(sym);
-  const prevPrice = getCurrentPrice(sym);
+  const bars = getSymbolBars();
+  const prevPrice = getCurrentPrice();
   const cleanPrice = Number(numericPrice.toFixed(2));
-  state.prices[sym] = cleanPrice;
-  liveFeedSourceBySymbol[sym] = sourceName;
+  state.price = cleanPrice;
+  state.prices = { [FOCUSED_SYMBOL]: cleanPrice };
+  liveFeedSource = sourceName;
 
   if (sourceName !== "SIMULATION" && sourceName !== "MICRO_TICK") {
-    lastExternalLiveAt[sym] = Date.now();
+    lastExternalLiveAt = Date.now();
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
@@ -1329,44 +1275,32 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", symbol = "XAU
     lastBar.low = Number(Math.min(lastBar.low, cleanPrice).toFixed(2));
   }
 
-  const evalM5 = evaluateM5ScalpSetup(sym, bars, cleanPrice);
-  state.evalBySymbol[sym] = evalM5;
+  const evalM5 = evaluateM5ScalpSetup(bars, cleanPrice);
+  state.aiEvaluation = evalM5;
+  state.evalBySymbol = { [FOCUSED_SYMBOL]: evalM5 };
 
-  if (sym === state.activeSymbol) {
-    for (const envName of ["demo", "real"]) {
-      const acc = getAccount(envName);
-      const mt5SymRecent = Date.now() - (lastMt5SymbolTickAt[sym] || 0) < 10000;
-      const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
-      if (
-        !mt5SymRecent &&
-        !mt5Recent &&
-        acc.isAutoExec &&
-        !acc.isPaused &&
-        acc.openPositions.length === 0 &&
-        Date.now() - Number(acc.lastAutoSignalAt || 0) >= 45000
-      ) {
-        const guard = checkGuards(acc, sym);
-        if (!guard.blocked && evalM5.decision === "VALID" && evalM5.score >= MIN_AI_SCORE) {
-          acc.lastAutoSignalAt = Date.now();
-          openSignalPositions(envName, evalM5.side, LOCKED_TF, evalM5.score, null, "AUTO_M5", sym);
-        }
+  for (const envName of ["demo", "real"]) {
+    const acc = getAccount(envName);
+    const mt5SymRecent = Date.now() - lastMt5SymbolTickAt < 10000;
+    const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
+    if (
+      !mt5SymRecent &&
+      !mt5Recent &&
+      acc.isAutoExec &&
+      !acc.isPaused &&
+      acc.openPositions.length === 0 &&
+      Date.now() - Number(acc.lastAutoSignalAt || 0) >= 45000
+    ) {
+      const guard = checkGuards(acc);
+      if (!guard.blocked && evalM5.decision === "VALID" && evalM5.score >= MIN_AI_SCORE) {
+        acc.lastAutoSignalAt = Date.now();
+        openSignalPositions(envName, evalM5.side, evalM5.score, null, "AUTO_M5");
       }
     }
   }
 
   monitorAllAccountsPositions();
   saveStateToDisk(false);
-}
-
-function mapProviderSymbolToInternal(rawSymbol) {
-  const clean = String(rawSymbol || "").trim().toUpperCase();
-  if (clean.includes("BTC") || clean === SYMBOL_SPECS["BTC/USD"].finnhubSymbol.toUpperCase()) {
-    return "BTC/USD";
-  }
-  if (clean.includes("XAU") || clean.includes("GOLD") || clean === SYMBOL_SPECS["XAU/USD"].finnhubSymbol.toUpperCase()) {
-    return "XAU/USD";
-  }
-  return normalizeSymbol(clean);
 }
 
 function connectRealtimePriceWebSocket() {
@@ -1382,20 +1316,17 @@ function connectRealtimePriceWebSocket() {
   }
 
   const wsUrl = `wss://ws.finnhub.io?token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
-  const fhXau = SYMBOL_SPECS["XAU/USD"].finnhubSymbol;
-  const fhBtc = SYMBOL_SPECS["BTC/USD"].finnhubSymbol;
+  const fhXau = XAU_SPEC.finnhubSymbol;
 
-  writeVpsLog("INFO", "PRICE_WS", `Menghubungkan ke Finnhub Real-Time WebSocket (${fhXau} & ${fhBtc})...`);
+  writeVpsLog("INFO", "PRICE_WS", `Menghubungkan ke Finnhub Real-Time WebSocket (${fhXau})...`);
 
   const ws = new globalThis.WebSocket(wsUrl);
   priceWs = ws;
 
   ws.addEventListener("open", () => {
-    writeVpsLog("INFO", "PRICE_WS", "WebSocket terhubung, mengirim subscribe simbol...");
+    writeVpsLog("INFO", "PRICE_WS", `WebSocket terhubung, subscribe ${fhXau}...`);
     try {
-      for (const subSym of [fhXau, fhBtc]) {
-        ws.send(JSON.stringify({ type: "subscribe", symbol: subSym }));
-      }
+      ws.send(JSON.stringify({ type: "subscribe", symbol: fhXau }));
     } catch {}
   });
 
@@ -1408,20 +1339,18 @@ function connectRealtimePriceWebSocket() {
       const msg = JSON.parse(rawText);
 
       if (msg.type === "trade" && Array.isArray(msg.data) && msg.data.length > 0) {
-        const latestBySym = {};
+        let latest = null;
         for (const tick of msg.data) {
           if (tick && tick.p !== undefined && !Number.isNaN(Number(tick.p))) {
-            const sym = mapProviderSymbolToInternal(tick.s);
             const tickTime = Number(tick.t || 0);
-            if (!latestBySym[sym] || tickTime >= latestBySym[sym].t) {
-              latestBySym[sym] = { price: Number(tick.p), t: tickTime };
+            if (!latest || tickTime >= latest.t) {
+              latest = { price: Number(tick.p), t: tickTime };
             }
           }
         }
-        for (const [sym, info] of Object.entries(latestBySym)) {
-          if (Date.now() - (lastMt5SymbolTickAt[sym] || 0) < 10000) continue;
-          lastWsTickAt[sym] = Date.now();
-          applyIncomingPrice(info.price, "FINNHUB_WS", sym);
+        if (latest && Date.now() - lastMt5SymbolTickAt >= 10000) {
+          lastWsTickAt = Date.now();
+          applyIncomingPrice(latest.price, "FINNHUB_WS");
         }
       }
     } catch (err) {
@@ -1445,25 +1374,21 @@ async function fetchRealtimeRestBackup() {
   if (!LIVE_PRICE_API_KEY) return;
   const activeAcc = getAccount(state.activeEnv);
   if (activeAcc.isPaused) return;
-
-  const sym = normalizeSymbol(state.activeSymbol);
-  if (Date.now() - (lastMt5SymbolTickAt[sym] || 0) < 10000) return;
-
-  const spec = getSymbolSpec(sym);
-  if (Date.now() - (lastWsTickAt[sym] || 0) < 1500) return;
+  if (Date.now() - lastMt5SymbolTickAt < 10000) return;
+  if (Date.now() - lastWsTickAt < 1500) return;
 
   try {
-    const endpoint = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(spec.finnhubSymbol)}&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
+    const endpoint = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(XAU_SPEC.finnhubSymbol)}&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
     const res = await fetch(endpoint);
     if (!res.ok) return;
     const data = await res.json();
     const rawPrice = data?.c;
 
     if (rawPrice !== undefined && Number(rawPrice) > 0 && !Number.isNaN(Number(rawPrice))) {
-      applyIncomingPrice(Number(rawPrice), "FINNHUB_REST", sym);
+      applyIncomingPrice(Number(rawPrice), "FINNHUB_REST");
     }
   } catch (err) {
-    writeVpsLog("ERROR", "PRICE_REST", `Gagal mengambil harga REST ${sym}`, { error: err.message });
+    writeVpsLog("ERROR", "PRICE_REST", "Gagal mengambil harga REST XAU/USD", { error: err.message });
   }
 }
 
@@ -1471,18 +1396,16 @@ function advanceMarketTick() {
   const activeAcc = getAccount(state.activeEnv);
   if (activeAcc.isPaused) return;
 
-  for (const sym of ["XAU/USD", "BTC/USD"]) {
-    const spec = getSymbolSpec(sym);
-    const mt5SymRecent = Date.now() - (lastMt5SymbolTickAt[sym] || 0) < 10000;
-    const mt5Recent = Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000 && sym === state.activeSymbol;
-    const freshExternalTick = Date.now() - (lastExternalLiveAt[sym] || 0) < 4000;
+  const spec = XAU_SPEC;
+  const mt5SymRecent = Date.now() - lastMt5SymbolTickAt < 10000;
+  const mt5Recent = Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000;
+  const freshExternalTick = Date.now() - lastExternalLiveAt < 4000;
 
-    if (!mt5SymRecent && !mt5Recent && !freshExternalTick) {
-      const prevPrice = getCurrentPrice(sym);
-      const microStep = Math.sin(Date.now() / 1600) * (spec.simStep * 0.6) + (Math.random() - 0.5) * spec.simStep;
-      const nextPrice = Number(Math.max(10, prevPrice + microStep).toFixed(2));
-      applyIncomingPrice(nextPrice, LIVE_PRICE_API_KEY ? "MICRO_TICK" : "SIMULATION", sym);
-    }
+  if (!mt5SymRecent && !mt5Recent && !freshExternalTick) {
+    const prevPrice = getCurrentPrice();
+    const microStep = Math.sin(Date.now() / 1600) * (spec.simStep * 0.6) + (Math.random() - 0.5) * spec.simStep;
+    const nextPrice = Number(Math.max(10, prevPrice + microStep).toFixed(2));
+    applyIncomingPrice(nextPrice, LIVE_PRICE_API_KEY ? "MICRO_TICK" : "SIMULATION");
   }
   monitorAllAccountsPositions();
 }
@@ -1498,26 +1421,15 @@ function resolveRequestEnv(req, parsedUrl, body = null) {
   return normalizeEnv(candidate);
 }
 
-function resolveRequestSymbol(req, parsedUrl, body = null) {
-  const candidate =
-    body?.symbol ||
-    parsedUrl.searchParams.get("symbol") ||
-    req.headers["x-symbol"] ||
-    state.activeSymbol ||
-    "XAU/USD";
-  return normalizeSymbol(candidate);
-}
-
-function buildStateResponsePayload(env, tf = "5", symbolOverride = null, options = {}) {
+function buildStateResponsePayload(env, tf = "5", options = {}) {
   const targetEnv = normalizeEnv(env);
-  const targetSym = normalizeSymbol(symbolOverride || state.activeSymbol || "XAU/USD");
-  const spec = getSymbolSpec(targetSym);
+  const spec = XAU_SPEC;
   const acc = getAccount(targetEnv);
-  const sess = getSessionStatusWib(targetSym);
-  const currentPrice = getCurrentPrice(targetSym);
-  const bars = getSymbolBars(targetSym);
-  const aiEvaluation = getSymbolEval(targetSym);
-  const currentSpreadPips = Number(acc.spreadBySymbol?.[targetSym] ?? spec.defaultSpreadPips);
+  const sess = getSessionStatusWib();
+  const currentPrice = getCurrentPrice();
+  const bars = getSymbolBars();
+  const aiEvaluation = getSymbolEval();
+  const currentSpreadPips = Number(acc.currentSpreadPips ?? spec.defaultSpreadPips);
 
   const filterDate = String(options.date || "ALL").trim();
   const includeArchive = options.includeArchive !== false;
@@ -1531,21 +1443,23 @@ function buildStateResponsePayload(env, tf = "5", symbolOverride = null, options
 
   const displayedBalance = computeBalanceForDate(acc, filterDate);
 
-  const mt5SymConnected = Date.now() - (lastMt5SymbolTickAt[targetSym] || 0) < 12000;
-  const mt5Connected = mt5SymConnected || Date.now() - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
+  const mt5Connected =
+    Date.now() - lastMt5SymbolTickAt < 12000 ||
+    Date.now() - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
   const isLiveFeedActive =
-    mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - (lastExternalLiveAt[targetSym] || 0) < 15000);
+    mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 15000);
 
   const flatState = {
     broker: "exness",
     timeframe: LOCKED_TF,
     brokerEnv: targetEnv,
     activeEnv: state.activeEnv,
-    symbol: targetSym,
-    activeSymbol: state.activeSymbol,
-    availableSymbols: Object.keys(SYMBOL_SPECS),
+    symbol: FOCUSED_SYMBOL,
+    activeSymbol: FOCUSED_SYMBOL,
+    availableSymbols: [FOCUSED_SYMBOL],
     symbolSpec: spec,
-    prices: state.prices,
+    price: currentPrice,
+    prices: { [FOCUSED_SYMBOL]: currentPrice },
     executionMode: EXECUTION_MODE,
     isAutoExec: acc.isAutoExec,
     isPaused: acc.isPaused,
@@ -1575,12 +1489,12 @@ function buildStateResponsePayload(env, tf = "5", symbolOverride = null, options
     timeframe: LOCKED_TF,
     broker: "exness",
     env: targetEnv,
-    symbol: targetSym,
-    availableSymbols: Object.keys(SYMBOL_SPECS),
+    symbol: FOCUSED_SYMBOL,
+    availableSymbols: [FOCUSED_SYMBOL],
     symbolSpec: spec,
     mt5Connected,
     liveFeedActive: isLiveFeedActive,
-    liveFeedSource: liveFeedSourceBySymbol[targetSym] || "SIMULATION",
+    liveFeedSource,
     livePrice: currentPrice,
     marketCondition: {
       bias: aiEvaluation?.side === "SELL" ? "M5 Bearish / Sell" : "M5 Bullish / Buy",
@@ -1666,7 +1580,7 @@ const server = http.createServer(async (req, res) => {
       const password = String(body.password || "");
       if (email === TERMINAL_EMAIL && password === TERMINAL_PASSWORD) {
         writeVpsLog("INFO", "AUTH", `Login berhasil: ${email}`);
-        return sendJson(res, 200, { ok: true, user: email, timeframe: LOCKED_TF });
+        return sendJson(res, 200, { ok: true, user: email, symbol: FOCUSED_SYMBOL, timeframe: LOCKED_TF });
       }
       writeVpsLog("WARN", "AUTH", `Percobaan login gagal: ${email || "(kosong)"}`);
       return sendJson(res, 401, { ok: false, message: "Email atau password salah" });
@@ -1675,17 +1589,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/api/symbol") {
       const body = await readJsonBody(req);
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const nextSym = resolveRequestSymbol(req, parsedUrl, body);
-      const applyDefaults = body.applyRecommendedRisk !== false;
-
-      switchActiveSymbol(nextSym, applyDefaults);
+      state.activeSymbol = FOCUSED_SYMBOL;
+      state.timeframe = LOCKED_TF;
       saveStateToDisk(true);
-      writeVpsLog("INFO", "SYMBOL_SWITCH", `Simbol aktif diubah ke ${nextSym} (${LOCKED_TF})`, {
-        env: targetEnv,
-        price: getCurrentPrice(nextSym),
-        applyDefaults,
-      });
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5", nextSym));
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
 
     if (req.method === "POST" && pathname === "/api/broker/account") {
@@ -1703,7 +1610,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       saveStateToDisk(true);
-      writeVpsLog("INFO", "BROKER_ENV", `Akun Exness aktif diubah ke ${targetEnv.toUpperCase()}`, {
+      writeVpsLog("INFO", "BROKER_ENV", `Akun Exness aktif diubah ke ${targetEnv.toUpperCase()} (${FOCUSED_SYMBOL})`, {
         balance: acc.balance,
         syncBalanceFromBroker: acc.syncBalanceFromBroker,
       });
@@ -1712,16 +1619,12 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && pathname === "/api/state") {
       const targetEnv = resolveRequestEnv(req, parsedUrl);
-      const querySym = parsedUrl.searchParams.get("symbol");
-      if (querySym && normalizeSymbol(querySym) !== state.activeSymbol) {
-        switchActiveSymbol(querySym, false);
-      }
       const dateParam = parsedUrl.searchParams.get("date") || "ALL";
       const includeArchiveParam = parsedUrl.searchParams.get("includeArchive") !== "0";
       return sendJson(
         res,
         200,
-        buildStateResponsePayload(targetEnv, "5", state.activeSymbol, {
+        buildStateResponsePayload(targetEnv, "5", {
           date: dateParam,
           includeArchive: includeArchiveParam,
         })
@@ -1747,11 +1650,6 @@ const server = http.createServer(async (req, res) => {
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
       state.activeEnv = targetEnv;
       const acc = getAccount(targetEnv);
-
-      if (body.symbol) {
-        switchActiveSymbol(body.symbol, Boolean(body.applyRecommendedRisk));
-      }
-      const activeSym = state.activeSymbol;
 
       if (body.riskConfig) {
         acc.riskConfig = { ...acc.riskConfig, ...body.riskConfig };
@@ -1783,17 +1681,19 @@ const server = http.createServer(async (req, res) => {
         }
       }
       if (body.currentSpreadPips !== undefined && !Number.isNaN(Number(body.currentSpreadPips))) {
-        acc.spreadBySymbol[activeSym] = Number(body.currentSpreadPips);
+        const sp = Number(body.currentSpreadPips);
+        acc.currentSpreadPips = sp;
+        acc.spreadBySymbol = { [FOCUSED_SYMBOL]: sp };
       }
 
       saveStateToDisk(true);
-      writeVpsLog("INFO", "SETTINGS", `[${targetEnv.toUpperCase()}] [${activeSym}] Konfigurasi disimpan`, {
+      writeVpsLog("INFO", "SETTINGS", `[${targetEnv.toUpperCase()}] [${FOCUSED_SYMBOL}] Konfigurasi disimpan`, {
         initialBalance: acc.initialBalance,
         balance: acc.balance,
         tpUsd: acc.riskConfig.quickCloseUsd,
         slPips: acc.riskConfig.slPipsDefault,
       });
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5", activeSym));
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
 
     if (req.method === "POST" && pathname === "/api/mode") {
@@ -1814,13 +1714,12 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/api/trade/manual") {
       const body = await readJsonBody(req);
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const targetSym = resolveRequestSymbol(req, parsedUrl, body);
       const action = String(body.action || "BUY").toUpperCase();
-      const result = await openSignalPositions(targetEnv, action, LOCKED_TF, null, null, "MANUAL", targetSym);
+      const result = await openSignalPositions(targetEnv, action, null, null, "MANUAL");
       if (!result.ok) {
-        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", ...buildStateResponsePayload(targetEnv, "5", targetSym) });
+        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", ...buildStateResponsePayload(targetEnv, "5") });
       }
-      return sendJson(res, 200, { ok: true, opened: result.opened, ...buildStateResponsePayload(targetEnv, "5", targetSym) });
+      return sendJson(res, 200, { ok: true, opened: result.opened, ...buildStateResponsePayload(targetEnv, "5") });
     }
 
     if (req.method === "POST" && pathname === "/api/trade/close") {
@@ -1828,11 +1727,10 @@ const server = http.createServer(async (req, res) => {
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
       const acc = getAccount(targetEnv);
       const targetId = body.id;
+      const currentPrice = getCurrentPrice();
 
       if (targetId === "ALL") {
         for (const pos of acc.openPositions) {
-          const sym = normalizeSymbol(pos.pair || state.activeSymbol);
-          const currentPrice = getCurrentPrice(sym);
           const { pips, floatingUsd } = calcFloatingMetrics(acc, pos, currentPrice);
           closeSinglePositionToJournal(acc, pos, currentPrice, pips, floatingUsd, "MANUAL_CLOSE_ALL");
         }
@@ -1843,8 +1741,6 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", ...buildStateResponsePayload(targetEnv, "5") });
         }
         const [pos] = acc.openPositions.splice(idx, 1);
-        const sym = normalizeSymbol(pos.pair || state.activeSymbol);
-        const currentPrice = getCurrentPrice(sym);
         const { pips, floatingUsd } = calcFloatingMetrics(acc, pos, currentPrice);
         closeSinglePositionToJournal(acc, pos, currentPrice, pips, floatingUsd, "MANUAL_CLOSE");
       }
@@ -1877,7 +1773,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         deletedId: targetId,
-        ...buildStateResponsePayload(targetEnv, "5", state.activeSymbol, {
+        ...buildStateResponsePayload(targetEnv, "5", {
           date: body.date || "ALL",
           includeArchive: true,
         }),
@@ -1898,7 +1794,7 @@ const server = http.createServer(async (req, res) => {
         const existingArchiveIds = new Set((acc.archivedJournal || []).map((x) => String(x.id)));
         const toArchive = acc.journal
           .filter((x) => x && x.id && !existingArchiveIds.has(String(x.id)))
-          .map((x) => ({ ...x, timeframe: LOCKED_TF, archived: true }));
+          .map((x) => ({ ...x, pair: FOCUSED_SYMBOL, timeframe: LOCKED_TF, archived: true }));
         acc.archivedJournal = [...toArchive, ...(acc.archivedJournal || [])].slice(0, 1500);
       } else if (!keepHistory) {
         acc.archivedJournal = [];
@@ -1926,7 +1822,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         message: "Saldo disetel sesuai target dan riwayat tetap tersimpan di arsip",
-        ...buildStateResponsePayload(targetEnv, "5", state.activeSymbol, {
+        ...buildStateResponsePayload(targetEnv, "5", {
           date: "ALL",
           includeArchive: true,
         }),
@@ -1940,31 +1836,28 @@ const server = http.createServer(async (req, res) => {
       const trades = Array.isArray(body.trades) ? body.trades : [];
       const replaceExisting = Boolean(body.replaceExisting);
 
-      const normalized = trades.map((t, idx) => {
-        const sym = normalizeSymbol(t.pair || state.activeSymbol);
-        return {
-          id: t.id || `bt_${targetEnv}_${Date.now()}_${idx}`,
-          env: targetEnv,
-          pair: sym,
-          timeframe: LOCKED_TF,
-          side: String(t.side || "BUY").toUpperCase(),
-          lot: Number(t.lot || 0.01),
-          entry: Number(t.entry || getCurrentPrice(sym)),
-          slPips: Number(t.slPips || 10),
-          tpPips: Number(t.tpPips || 15),
-          pips: Number(t.pips || 0),
-          score: Number(t.score || 75),
-          r: Number(t.r || 0),
-          profitUsd: Number(t.profitUsd ?? 0),
-          date: t.date || getTodayIsoWib(),
-          time: t.time || getNowTimeWib(),
-          archived: false,
-        };
-      });
+      const normalized = trades.map((t, idx) => ({
+        id: t.id || `bt_${targetEnv}_${Date.now()}_${idx}`,
+        env: targetEnv,
+        pair: FOCUSED_SYMBOL,
+        timeframe: LOCKED_TF,
+        side: String(t.side || "BUY").toUpperCase(),
+        lot: Number(t.lot || 0.01),
+        entry: Number(t.entry || getCurrentPrice()),
+        slPips: Number(t.slPips || 10),
+        tpPips: Number(t.tpPips || 15),
+        pips: Number(t.pips || 0),
+        score: Number(t.score || 75),
+        r: Number(t.r || 0),
+        profitUsd: Number(t.profitUsd ?? 0),
+        date: t.date || getTodayIsoWib(),
+        time: t.time || getNowTimeWib(),
+        archived: false,
+      }));
 
       acc.journal = replaceExisting ? normalized : [...normalized, ...acc.journal];
       saveStateToDisk(true);
-      writeVpsLog("INFO", "IMPORT_BT", `[${targetEnv.toUpperCase()}] Mengimpor ${normalized.length} data backtest`, { replaceExisting });
+      writeVpsLog("INFO", "IMPORT_BT", `[${targetEnv.toUpperCase()}] Mengimpor ${normalized.length} data backtest XAU/USD`, { replaceExisting });
       return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(targetEnv, "5") });
     }
 
@@ -1979,20 +1872,21 @@ const server = http.createServer(async (req, res) => {
       }
 
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const targetSym = resolveRequestSymbol(req, parsedUrl, body);
       const acc = getAccount(targetEnv);
       lastMt5HeartbeatAt[targetEnv] = Date.now();
-      lastMt5SymbolTickAt[targetSym] = Date.now();
+      lastMt5SymbolTickAt = Date.now();
 
       if (body.spreadPips !== undefined && !Number.isNaN(Number(body.spreadPips))) {
-        acc.spreadBySymbol[targetSym] = Number(body.spreadPips);
+        const sp = Number(body.spreadPips);
+        acc.currentSpreadPips = sp;
+        acc.spreadBySymbol = { [FOCUSED_SYMBOL]: sp };
       }
       if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
         applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
       }
       if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
-        const feedLabel = String(body.source || (targetSym === "XAU/USD" ? "MT5_XAU_LIVE" : `MT5_${targetEnv.toUpperCase()}`)).trim();
-        applyIncomingPrice(Number(body.price), feedLabel, targetSym);
+        const feedLabel = String(body.source || "MT5_XAU_LIVE").trim();
+        applyIncomingPrice(Number(body.price), feedLabel);
       } else {
         monitorAllAccountsPositions();
       }
@@ -2002,15 +1896,15 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 200, {
         ok: true,
+        symbol: FOCUSED_SYMBOL,
         timeframe: LOCKED_TF,
         broker: "exness",
         env: targetEnv,
-        symbol: targetSym,
-        feedSource: liveFeedSourceBySymbol[targetSym],
+        feedSource: liveFeedSource,
         balance: acc.balance,
         equity: acc.equity,
-        livePrice: getCurrentPrice(targetSym),
-        aiEvaluation: getSymbolEval(targetSym),
+        livePrice: getCurrentPrice(),
+        aiEvaluation: getSymbolEval(),
         commands: queuedCommands,
       });
     }
@@ -2025,9 +1919,9 @@ const server = http.createServer(async (req, res) => {
 loadStateFromDisk();
 writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
   broker: "exness",
+  symbol: FOCUSED_SYMBOL,
   timeframe: LOCKED_TF,
   stateFile: STATE_FILE_PATH,
-  activeSymbol: state.activeSymbol,
   executionMode: EXECUTION_MODE,
   feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
   minAiScore: MIN_AI_SCORE,
@@ -2051,5 +1945,5 @@ process.on("SIGTERM", () => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT}`);
+  writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT} (Fokus ${FOCUSED_SYMBOL} ${LOCKED_TF})`);
 });

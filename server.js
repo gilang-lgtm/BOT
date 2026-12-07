@@ -14,10 +14,9 @@ const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicantik")
 const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
 const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
-const WS_BROADCAST_MIN_INTERVAL_MS = Math.max(50, Number(process.env.WS_BROADCAST_MIN_INTERVAL_MS || 120));
-const CLOSE_CONFIRM_TIMEOUT_MS = Math.max(3000, Number(process.env.CLOSE_CONFIRM_TIMEOUT_MS || 6000));
+const WS_BROADCAST_MIN_INTERVAL_MS = Math.max(30, Number(process.env.WS_BROADCAST_MIN_INTERVAL_MS || 60));
 const LOCKED_TF = "M5";
-let barsAreReal = false; // true setelah EA mengirim candle asli dari MT5
+let barsAreReal = false;
 const FOCUSED_SYMBOL = "XAU/USD";
 
 function resolveStateFilePath() {
@@ -254,7 +253,7 @@ function createDefaultEvaluation(priceOverride = null) {
     reasons: [
       `+ Analisa detail candle & struktur M5 (${FOCUSED_SYMBOL})`,
       `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
-      "+ Fokus penuh XAU/USD (SL/TP & Exit di Website)",
+      "+ Fokus penuh XAU/USD (Instant Close & SL/TP di Website)",
     ],
   };
 }
@@ -339,8 +338,8 @@ function queueMt5Command(env, cmdObj) {
     timeframe: LOCKED_TF,
     ...cmdObj,
   });
-  if (pendingMt5Commands[targetEnv].length > 50) {
-    pendingMt5Commands[targetEnv] = pendingMt5Commands[targetEnv].slice(-50);
+  if (pendingMt5Commands[targetEnv].length > 80) {
+    pendingMt5Commands[targetEnv] = pendingMt5Commands[targetEnv].slice(-80);
   }
 }
 
@@ -684,9 +683,6 @@ function loadStateFromDisk() {
         timeframe: LOCKED_TF,
         activeEnv: state.activeEnv,
         price: state.price,
-        demoJournalCount: state.accounts.demo.journal.length,
-        demoArchivedCount: state.accounts.demo.archivedJournal.length,
-        demoBalance: state.accounts.demo.balance,
       });
     } else {
       saveStateToDisk(true);
@@ -955,8 +951,10 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
     }
   }
 
-  acc.journal.unshift({
+  const existingIdx = acc.journal.findIndex((j) => String(j.id) === String(pos.id));
+  const entryRow = {
     id: pos.id,
+    shortTag: pos.shortTag || "",
     env: acc.env,
     pair: FOCUSED_SYMBOL,
     leg: pos.leg || "",
@@ -975,7 +973,13 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
     date: getTodayIsoWib(),
     time: getNowTimeWib(),
     archived: false,
-  });
+  };
+
+  if (existingIdx >= 0) {
+    acc.journal[existingIdx] = entryRow;
+  } else {
+    acc.journal.unshift(entryRow);
+  }
 
   if (acc.journal.length > 500) {
     const overflow = acc.journal.slice(500).map((item) => ({ ...item, archived: true }));
@@ -985,10 +989,11 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
 
   writeVpsLog(
     roundedUsd >= 0 ? "INFO" : "WARN",
-    "CLOSE_POS",
-    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
+    "INSTANT_CLOSE",
+    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} ${pos.id} langsung ditutup (${reasonLabel})`,
     {
       id: pos.id,
+      shortTag: pos.shortTag || "",
       entry: pos.entry,
       closePrice: Number(closePrice.toFixed(2)),
       pips: Number(pips.toFixed(1)),
@@ -999,96 +1004,126 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
   );
 }
 
-function triggerServerCloseAndQueueMt5(acc, pos, reasonLabel, targetClosePrice = null) {
+// Langsung close di website tanpa menunggu "Closing..." dan langsung kirim sinyal CLOSE ke MT5
+function executeInstantCloseAndNotifyMt5(acc, pos, reasonLabel, targetClosePrice = null) {
   if (!pos) return false;
   const fallbackPrice = Number.isFinite(Number(targetClosePrice)) ? Number(targetClosePrice) : getCurrentPrice();
-  const { pips, floatingUsd, floatingR, exitPrice } = calcFloatingMetrics(acc, pos, fallbackPrice);
-  const alreadyClosing = pos.status === "CLOSING" || pos.lockStatus === "CLOSING";
+  const { pips, floatingUsd, exitPrice } = calcFloatingMetrics(acc, pos, fallbackPrice);
 
-  pos.status = "CLOSING";
-  pos.lockStatus = "CLOSING";
-  pos.closeReason = reasonLabel || pos.closeReason || "SERVER_CLOSE";
-  pos.closingRequestedAt = pos.closingRequestedAt || Date.now();
-  pos.closingPriceEstimate = Number(exitPrice.toFixed(2));
-  pos.floatingUsd = Number(floatingUsd.toFixed(2));
-  pos.floatingR = Number(floatingR.toFixed(2));
-  pos.pair = FOCUSED_SYMBOL;
-  pos.timeframe = LOCKED_TF;
-
-  if (!alreadyClosing) {
-    queueMt5Command(acc.env, {
-      action: "CLOSE",
-      orderId: pos.id,
-      ticket: pos.ticket || pos.mt5Ticket || null,
-      side: pos.side,
-      symbol: FOCUSED_SYMBOL,
-      brokerSymbol: XAU_SPEC.brokerSymbol,
-      lot: Number(pos.lot || 0.01),
-      closePrice: pos.closingPriceEstimate,
-      reason: pos.closeReason,
-    });
-    writeVpsLog(
-      "INFO",
-      "SERVER_CLOSE_SIGNAL",
-      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Sinyal CLOSE dikirim ke MT5 (${pos.side} ${pos.id})`,
-      {
-        reason: pos.closeReason,
-        entry: pos.entry,
-        exitPrice: pos.closingPriceEstimate,
-        pips: Number(pips.toFixed(1)),
-        floatingUsd: pos.floatingUsd,
-      }
-    );
+  const idx = acc.openPositions.findIndex((p) => String(p.id) === String(pos.id));
+  if (idx !== -1) {
+    acc.openPositions.splice(idx, 1);
   }
 
-  return !alreadyClosing;
+  closeSinglePositionToJournal(
+    acc,
+    pos,
+    exitPrice,
+    pips,
+    floatingUsd,
+    reasonLabel || "SERVER_INSTANT_CLOSE",
+    false
+  );
+
+  queueMt5Command(acc.env, {
+    action: "CLOSE",
+    orderId: pos.id,
+    shortTag: pos.shortTag || "",
+    ticket: pos.ticket || pos.mt5Ticket || null,
+    side: pos.side,
+    symbol: FOCUSED_SYMBOL,
+    brokerSymbol: XAU_SPEC.brokerSymbol,
+    lot: Number(pos.lot || 0.01),
+    closePrice: Number(exitPrice.toFixed(2)),
+    reason: reasonLabel || "SERVER_INSTANT_CLOSE",
+  });
+
+  return true;
 }
 
-function finalizeClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}, hasBrokerBalanceInPayload = false) {
-  const idx = acc.openPositions.findIndex((p) => {
+function reconcileClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}, hasBrokerBalanceInPayload = false) {
+  // 1. Cek jika masih ada di openPositions (misal close manual dari terminal MT5)
+  const openIdx = acc.openPositions.findIndex((p) => {
     if (!p) return false;
     if (matcher.orderId && String(p.id) === String(matcher.orderId)) return true;
+    if (matcher.shortTag && String(p.shortTag || "") === String(matcher.shortTag)) return true;
     if (matcher.ticket && String(p.ticket || p.mt5Ticket || "") === String(matcher.ticket)) return true;
     return false;
   });
 
-  if (idx === -1) return null;
+  if (openIdx !== -1) {
+    const [pos] = acc.openPositions.splice(openIdx, 1);
+    const currentPrice = getCurrentPrice();
+    const actualClosePrice =
+      confirmPayload.closePrice !== undefined && !Number.isNaN(Number(confirmPayload.closePrice))
+        ? Number(confirmPayload.closePrice)
+        : getEffectiveExitPrice(acc.env, pos, currentPrice);
+    const calc = calcFloatingMetrics(acc, pos, actualClosePrice);
+    const actualPips =
+      confirmPayload.pips !== undefined && !Number.isNaN(Number(confirmPayload.pips))
+        ? Number(confirmPayload.pips)
+        : calc.pips;
+    const actualProfitUsd =
+      confirmPayload.profitUsd !== undefined && !Number.isNaN(Number(confirmPayload.profitUsd))
+        ? Number(confirmPayload.profitUsd)
+        : confirmPayload.profit !== undefined && !Number.isNaN(Number(confirmPayload.profit))
+          ? Number(confirmPayload.profit)
+          : calc.floatingUsd;
 
-  const [pos] = acc.openPositions.splice(idx, 1);
-  const currentPrice = getCurrentPrice();
-  const actualClosePrice =
-    confirmPayload.closePrice !== undefined && !Number.isNaN(Number(confirmPayload.closePrice))
-      ? Number(confirmPayload.closePrice)
-      : Number(
-          confirmPayload.price !== undefined && !Number.isNaN(Number(confirmPayload.price))
-            ? confirmPayload.price
-            : getEffectiveExitPrice(acc.env, pos, currentPrice)
-        );
+    closeSinglePositionToJournal(
+      acc,
+      pos,
+      actualClosePrice,
+      actualPips,
+      actualProfitUsd,
+      String(confirmPayload.closeReason || "MT5_CLOSE"),
+      hasBrokerBalanceInPayload && acc.syncBalanceFromBroker !== false
+    );
+    return true;
+  }
 
-  const calc = calcFloatingMetrics(acc, pos, actualClosePrice);
-  const actualPips =
-    confirmPayload.pips !== undefined && !Number.isNaN(Number(confirmPayload.pips))
-      ? Number(confirmPayload.pips)
-      : calc.pips;
+  // 2. Jika sudah langsung dicatat di jurnal website, perbarui angka closePrice & profitUsd dengan eksekusi real MT5
+  const journalIdx = acc.journal.findIndex((j) => {
+    if (!j) return false;
+    if (matcher.orderId && String(j.id) === String(matcher.orderId)) return true;
+    if (matcher.shortTag && String(j.shortTag || "") === String(matcher.shortTag)) return true;
+    return false;
+  });
 
-  const actualProfitUsd =
-    confirmPayload.profitUsd !== undefined && !Number.isNaN(Number(confirmPayload.profitUsd))
-      ? Number(confirmPayload.profitUsd)
-      : confirmPayload.profit !== undefined && !Number.isNaN(Number(confirmPayload.profit))
-        ? Number(confirmPayload.profit)
-        : calc.floatingUsd;
+  if (journalIdx !== -1) {
+    const row = acc.journal[journalIdx];
+    const spec = XAU_SPEC;
+    const lot = Number(row.lot || 0.01);
+    const slPips = Math.max(0.5, Number(row.slPips || spec.defaultSlPips));
+    const slUsd = Math.max(0.01, (slPips / spec.pipsPerPoint) * spec.usdPerPointPerLot * lot);
 
-  const reasonLabel = String(confirmPayload.closeReason || pos.closeReason || "MT5_CONFIRMED_CLOSE");
-  closeSinglePositionToJournal(
-    acc,
-    pos,
-    actualClosePrice,
-    actualPips,
-    actualProfitUsd,
-    reasonLabel,
-    hasBrokerBalanceInPayload && acc.syncBalanceFromBroker !== false
-  );
-  return pos;
+    if (confirmPayload.closePrice !== undefined && !Number.isNaN(Number(confirmPayload.closePrice))) {
+      row.closePrice = Number(Number(confirmPayload.closePrice).toFixed(2));
+    }
+    if (confirmPayload.pips !== undefined && !Number.isNaN(Number(confirmPayload.pips))) {
+      row.pips = Number(Number(confirmPayload.pips).toFixed(1));
+    }
+    const incomingUsd =
+      confirmPayload.profitUsd !== undefined && !Number.isNaN(Number(confirmPayload.profitUsd))
+        ? Number(confirmPayload.profitUsd)
+        : confirmPayload.profit !== undefined && !Number.isNaN(Number(confirmPayload.profit))
+          ? Number(confirmPayload.profit)
+          : null;
+
+    if (incomingUsd !== null) {
+      const prevUsd = Number(row.profitUsd || 0);
+      const nextUsd = Number(incomingUsd.toFixed(2));
+      row.profitUsd = nextUsd;
+      row.r = Number((nextUsd / slUsd).toFixed(2));
+      if (!hasBrokerBalanceInPayload) {
+        acc.balance = Number((Number(acc.balance) - prevUsd + nextUsd).toFixed(2));
+        acc.equity = Number((Number(acc.equity ?? acc.balance) - prevUsd + nextUsd).toFixed(2));
+      }
+    }
+    return true;
+  }
+
+  return false;
 }
 
 function processMt5CloseConfirmations(acc, body = {}) {
@@ -1101,9 +1136,10 @@ function processMt5CloseConfirmations(acc, body = {}) {
   if (Array.isArray(body.closedTickets)) {
     body.closedTickets.forEach((t) => list.push({ ticket: t }));
   }
-  if (body.closedOrderId || body.closedTicket) {
+  if (body.closedOrderId || body.closedTicket || body.shortTag) {
     list.push({
       orderId: body.closedOrderId,
+      shortTag: body.shortTag,
       ticket: body.closedTicket,
       closePrice: body.closePrice,
       profitUsd: body.profitUsd ?? body.profit,
@@ -1114,13 +1150,13 @@ function processMt5CloseConfirmations(acc, body = {}) {
 
   for (const item of list) {
     if (!item || typeof item !== "object") continue;
-    const finalized = finalizeClosedPositionFromMt5(
+    const updated = reconcileClosedPositionFromMt5(
       acc,
-      { orderId: item.orderId || item.id, ticket: item.ticket || item.mt5Ticket },
+      { orderId: item.orderId || item.id, shortTag: item.shortTag, ticket: item.ticket || item.mt5Ticket },
       item,
       hasBrokerBalance
     );
-    if (finalized) closedAny = true;
+    if (updated) closedAny = true;
   }
 
   return closedAny;
@@ -1139,9 +1175,9 @@ function monitorAccountPositions(acc) {
   const lockSecureR = Number(cfg.lockSecureR ?? 0.3);
 
   let changed = false;
-  const stillOpen = [];
+  const snapshot = [...acc.openPositions];
 
-  for (const pos of acc.openPositions) {
+  for (const pos of snapshot) {
     const { pips, floatingUsd, floatingR, exitPrice } = calcFloatingMetrics(acc, pos, currentPrice);
     const entry = Number(pos.entry);
     const slPips = Math.max(0.5, Number(pos.slPips || cfg.slPipsDefault || spec.defaultSlPips));
@@ -1155,33 +1191,9 @@ function monitorAccountPositions(acc) {
           : entry - Number(pos.tpPips || slPips * 1.5) / spec.pipsPerPoint)
     );
 
-    if (pos.status === "CLOSING") {
-      const elapsedClosing = Date.now() - Number(pos.closingRequestedAt || Date.now());
-      if (elapsedClosing >= CLOSE_CONFIRM_TIMEOUT_MS) {
-        closeSinglePositionToJournal(
-          acc,
-          pos,
-          exitPrice,
-          Number(pips.toFixed(1)),
-          Number(floatingUsd.toFixed(2)),
-          `${pos.closeReason || "SERVER_CLOSE"}_TIMEOUT`,
-          false
-        );
-        changed = true;
-        continue;
-      }
-      pos.pair = FOCUSED_SYMBOL;
-      pos.timeframe = LOCKED_TF;
-      pos.lockStatus = "CLOSING";
-      pos.floatingUsd = Number(floatingUsd.toFixed(2));
-      pos.floatingR = Number(floatingR.toFixed(2));
-      stillOpen.push(pos);
-      continue;
-    }
-
     if (maxLossUsdPerPos > 0 && floatingUsd <= -Math.abs(maxLossUsdPerPos)) {
-      changed = triggerServerCloseAndQueueMt5(acc, pos, "MAX_LOSS_PER_POS", exitPrice) || changed;
-      stillOpen.push(pos);
+      executeInstantCloseAndNotifyMt5(acc, pos, "MAX_LOSS_PER_POS", exitPrice);
+      changed = true;
       continue;
     }
 
@@ -1190,8 +1202,8 @@ function monitorAccountPositions(acc) {
       const reasonSl = pos.lockStatus && String(pos.lockStatus).startsWith("LOCKED")
         ? `PROFIT_LOCK_HIT (${pos.lockStatus})`
         : "STOP_LOSS";
-      changed = triggerServerCloseAndQueueMt5(acc, pos, reasonSl, activeSlPrice) || changed;
-      stillOpen.push(pos);
+      executeInstantCloseAndNotifyMt5(acc, pos, reasonSl, activeSlPrice);
+      changed = true;
       continue;
     }
 
@@ -1202,15 +1214,15 @@ function monitorAccountPositions(acc) {
       pips >= minQuickPips;
 
     if (hitSinglePosTp) {
-      changed = triggerServerCloseAndQueueMt5(acc, pos, "TP_PER_POS", exitPrice) || changed;
-      stillOpen.push(pos);
+      executeInstantCloseAndNotifyMt5(acc, pos, "TP_PER_POS", exitPrice);
+      changed = true;
       continue;
     }
 
     const hitFullTp = pos.side === "BUY" ? exitPrice >= tpPrice : exitPrice <= tpPrice;
     if (hitFullTp) {
-      changed = triggerServerCloseAndQueueMt5(acc, pos, "TP_TARGET", tpPrice) || changed;
-      stillOpen.push(pos);
+      executeInstantCloseAndNotifyMt5(acc, pos, "TP_TARGET", tpPrice);
+      changed = true;
       continue;
     }
 
@@ -1231,19 +1243,14 @@ function monitorAccountPositions(acc) {
     }
 
     pos.slCurrent = Number(activeSlPrice.toFixed(2));
-    pos.status = pos.status || "OPEN";
+    pos.status = "OPEN";
     pos.pair = FOCUSED_SYMBOL;
     pos.timeframe = LOCKED_TF;
     pos.floatingUsd = Number(floatingUsd.toFixed(2));
     pos.floatingR = Number(floatingR.toFixed(2));
-    stillOpen.push(pos);
   }
 
-  if (changed || stillOpen.length !== acc.openPositions.length) {
-    acc.openPositions = stillOpen;
-    return true;
-  }
-  return false;
+  return changed;
 }
 
 function monitorAllAccountsPositions() {
@@ -1251,6 +1258,7 @@ function monitorAllAccountsPositions() {
   const rChanged = monitorAccountPositions(getAccount("real"));
   if (dChanged || rChanged) {
     saveStateToDisk(true);
+    broadcastStateToClients(state.activeEnv, true);
   }
 }
 
@@ -1354,8 +1362,10 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
 
   const created = [];
   for (let i = 1; i <= entriesCount; i++) {
+    const shortTag = `${Date.now().toString(36).slice(-5)}${i}${Math.floor(Math.random() * 36).toString(36)}`;
     const pos = {
-      id: `pos_${acc.env}_XAUUSD_${Date.now()}_${i}_${Math.floor(Math.random() * 1000)}`,
+      id: `pos_${acc.env}_${shortTag}`,
+      shortTag,
       env: acc.env,
       pair: FOCUSED_SYMBOL,
       leg: entriesCount > 1 ? `Leg ${i}/${entriesCount}` : "Single",
@@ -1387,7 +1397,6 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
     acc.openPositions.push(pos);
     created.push(pos);
 
-    // Kirim OPEN ke MT5 tanpa SL/TP di broker; SL/TP dipantau oleh server website
     queueMt5Command(acc.env, {
       action: "OPEN",
       side: pos.side,
@@ -1397,6 +1406,7 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
       slPips: 0,
       tpPips: 0,
       orderId: pos.id,
+      shortTag: pos.shortTag,
     });
   }
 
@@ -1730,7 +1740,7 @@ function broadcastStateToClients(envOverride = null, immediate = false) {
   if (!wsBroadcastTimer) {
     wsBroadcastTimer = setTimeout(() => {
       flushWsBroadcast(envOverride);
-    }, Math.max(20, WS_BROADCAST_MIN_INTERVAL_MS - elapsed));
+    }, Math.max(15, WS_BROADCAST_MIN_INTERVAL_MS - elapsed));
   }
 }
 
@@ -1840,10 +1850,6 @@ const server = http.createServer(async (req, res) => {
 
       saveStateToDisk(true);
       broadcastStateToClients(targetEnv, true);
-      writeVpsLog("INFO", "BROKER_ENV", `Akun Exness aktif diubah ke ${targetEnv.toUpperCase()} (${FOCUSED_SYMBOL})`, {
-        balance: acc.balance,
-        syncBalanceFromBroker: acc.syncBalanceFromBroker,
-      });
       return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
 
@@ -1918,12 +1924,6 @@ const server = http.createServer(async (req, res) => {
 
       saveStateToDisk(true);
       broadcastStateToClients(targetEnv, true);
-      writeVpsLog("INFO", "SETTINGS", `[${targetEnv.toUpperCase()}] [${FOCUSED_SYMBOL}] Konfigurasi disimpan`, {
-        initialBalance: acc.initialBalance,
-        balance: acc.balance,
-        tpUsd: acc.riskConfig.quickCloseUsd,
-        slPips: acc.riskConfig.slPipsDefault,
-      });
       return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
 
@@ -1936,10 +1936,6 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.isPaused === "boolean") acc.isPaused = body.isPaused;
       saveStateToDisk(true);
       broadcastStateToClients(targetEnv, true);
-      writeVpsLog("INFO", "MODE", `[${targetEnv.toUpperCase()}] Mode eksekusi diubah`, {
-        isAutoExec: acc.isAutoExec,
-        isPaused: acc.isPaused,
-      });
       return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
 
@@ -1954,6 +1950,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, opened: result.opened, ...buildStateResponsePayload(targetEnv, "5") });
     }
 
+    // Direct Instant Close: langsung hapus dari openPositions, catat jurnal, & kirim sinyal CLOSE ke MT5
     if (req.method === "POST" && pathname === "/api/trade/close") {
       const body = await readJsonBody(req);
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
@@ -1962,23 +1959,32 @@ const server = http.createServer(async (req, res) => {
       const currentPrice = getCurrentPrice();
 
       if (targetId === "ALL") {
-        if (!acc.openPositions.length) {
-          return sendJson(res, 200, { ok: true, closingCount: 0, ...buildStateResponsePayload(targetEnv, "5") });
+        const list = [...acc.openPositions];
+        if (!list.length) {
+          queueMt5Command(acc.env, {
+            action: "CLOSE",
+            orderId: "ALL",
+            shortTag: "",
+            symbol: FOCUSED_SYMBOL,
+            brokerSymbol: XAU_SPEC.brokerSymbol,
+            reason: "MANUAL_CLOSE_ALL",
+          });
+          return sendJson(res, 200, { ok: true, closedCount: 0, ...buildStateResponsePayload(targetEnv, "5") });
         }
-        for (const pos of acc.openPositions) {
-          triggerServerCloseAndQueueMt5(acc, pos, "MANUAL_CLOSE_ALL", currentPrice);
+        for (const pos of list) {
+          executeInstantCloseAndNotifyMt5(acc, pos, "MANUAL_CLOSE_ALL", currentPrice);
         }
       } else {
-        const pos = acc.openPositions.find((p) => p.id === targetId);
+        const pos = acc.openPositions.find((p) => String(p.id) === String(targetId));
         if (!pos) {
           return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", ...buildStateResponsePayload(targetEnv, "5") });
         }
-        triggerServerCloseAndQueueMt5(acc, pos, "MANUAL_CLOSE", currentPrice);
+        executeInstantCloseAndNotifyMt5(acc, pos, "MANUAL_CLOSE", currentPrice);
       }
 
       saveStateToDisk(true);
       broadcastStateToClients(targetEnv, true);
-      return sendJson(res, 200, { ok: true, status: "CLOSING", ...buildStateResponsePayload(targetEnv, "5") });
+      return sendJson(res, 200, { ok: true, status: "CLOSED", ...buildStateResponsePayload(targetEnv, "5") });
     }
 
     if (req.method === "POST" && pathname === "/api/journal/delete") {
@@ -2002,7 +2008,6 @@ const server = http.createServer(async (req, res) => {
 
       saveStateToDisk(true);
       broadcastStateToClients(targetEnv, true);
-      writeVpsLog("INFO", "JOURNAL_DELETE", `[${targetEnv.toUpperCase()}] Menghapus transaksi ${targetId}`);
       return sendJson(res, 200, {
         ok: true,
         deletedId: targetId,
@@ -2052,7 +2057,6 @@ const server = http.createServer(async (req, res) => {
 
       saveStateToDisk(true);
       broadcastStateToClients(targetEnv, true);
-      writeVpsLog("WARN", "JOURNAL_RESET", `[${targetEnv.toUpperCase()}] Saldo di-set ke ${cleanBalance} (arsip=${acc.archivedJournal.length})`);
       return sendJson(res, 200, {
         ok: true,
         message: "Saldo disetel sesuai target dan riwayat tetap tersimpan di arsip",
@@ -2092,7 +2096,6 @@ const server = http.createServer(async (req, res) => {
       acc.journal = replaceExisting ? normalized : [...normalized, ...acc.journal];
       saveStateToDisk(true);
       broadcastStateToClients(targetEnv, true);
-      writeVpsLog("INFO", "IMPORT_BT", `[${targetEnv.toUpperCase()}] Mengimpor ${normalized.length} data backtest XAU/USD`, { replaceExisting });
       return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(targetEnv, "5") });
     }
 
@@ -2223,7 +2226,6 @@ const server = http.createServer(async (req, res) => {
       state.evalBySymbol = { [FOCUSED_SYMBOL]: evalM5 };
       saveStateToDisk();
       broadcastStateToClients(state.activeEnv, true);
-      writeVpsLog("INFO", "MT5_HISTORY", `Candle asli dari MT5 diterima: ${clean.length} bar M5`, { last: lastClose });
       return sendJson(res, 200, { ok: true, count: clean.length });
     }
 
@@ -2268,7 +2270,6 @@ writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
   executionMode: EXECUTION_MODE,
   feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
   minAiScore: MIN_AI_SCORE,
-  logFile: LOG_FILE_PATH,
 });
 
 if (LIVE_PRICE_API_KEY) {
@@ -2276,7 +2277,7 @@ if (LIVE_PRICE_API_KEY) {
   fetchRealtimeRestBackup();
   setInterval(fetchRealtimeRestBackup, LIVE_POLL_INTERVAL_MS);
 }
-setInterval(advanceMarketTick, 800);
+setInterval(advanceMarketTick, 500);
 
 process.on("SIGTERM", () => {
   isShuttingDown = true;

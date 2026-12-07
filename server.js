@@ -80,7 +80,7 @@ const XAU_SPEC = {
   usdPerPointPerLot: 100,
   defaultSpreadPips: 1.8,
   defaultSlPips: 10.0,
-  defaultQuickClosePips: 5.0,
+  defaultQuickClosePips: 2.0,
   maxSpreadPips: 3.5,
   emaGapThreshold: 0.06,
   emaPullbackTol: 0.15,
@@ -185,7 +185,7 @@ const DEFAULT_RISK_CONFIG = {
   maxLot: 0.5,
   entriesPerSignal: 1,
   quickCloseEnabled: true,
-  quickClosePips: 5.0,
+  quickClosePips: 2.0,
   quickCloseUsd: 0.5,
   slPipsDefault: 10.0,
   maxLossUsdPerPos: 1.5,
@@ -254,7 +254,7 @@ function createDefaultEvaluation(priceOverride = null) {
     reasons: [
       `+ Analisa detail candle & struktur M5 (${FOCUSED_SYMBOL})`,
       `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
-      "+ Fokus penuh XAU/USD (MT5 Bridge & Feed Aktif)",
+      "+ Fokus penuh XAU/USD (SL/TP & Exit di Website)",
     ],
   };
 }
@@ -305,6 +305,10 @@ let lastExternalLiveAt = 0;
 let lastWsTickAt = 0;
 let liveFeedSource = "SIMULATION";
 let pendingMt5Commands = { demo: [], real: [] };
+let latestQuoteByEnv = {
+  demo: { bid: null, ask: null },
+  real: { bid: null, ask: null },
+};
 
 let lastDiskSaveAt = 0;
 let diskSaveTimer = null;
@@ -338,6 +342,15 @@ function queueMt5Command(env, cmdObj) {
   if (pendingMt5Commands[targetEnv].length > 50) {
     pendingMt5Commands[targetEnv] = pendingMt5Commands[targetEnv].slice(-50);
   }
+}
+
+function getEffectiveExitPrice(env, pos, fallbackPrice) {
+  const q = latestQuoteByEnv[normalizeEnv(env)] || {};
+  const bid = Number(q.bid);
+  const ask = Number(q.ask);
+  if (pos.side === "BUY" && Number.isFinite(bid) && bid > 10) return bid;
+  if (pos.side === "SELL" && Number.isFinite(ask) && ask > 10) return ask;
+  return Number(fallbackPrice);
 }
 
 function getAccount(env) {
@@ -822,14 +835,15 @@ function calcFloatingMetrics(acc, pos, currentPrice) {
   const spec = XAU_SPEC;
   const entry = Number(pos.entry);
   const lot = Number(pos.lot || 0.01);
-  const diffPoints = pos.side === "BUY" ? currentPrice - entry : entry - currentPrice;
+  const exitPrice = getEffectiveExitPrice(acc.env, pos, currentPrice);
+  const diffPoints = pos.side === "BUY" ? exitPrice - entry : entry - exitPrice;
   const pips = diffPoints * spec.pipsPerPoint;
   const floatingUsd = diffPoints * spec.usdPerPointPerLot * lot;
   const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || spec.defaultSlPips));
   const slPoints = slPips / spec.pipsPerPoint;
   const slUsd = Math.max(0.01, slPoints * spec.usdPerPointPerLot * lot);
   const floatingR = floatingUsd / slUsd;
-  return { pips, floatingUsd, floatingR, slUsd };
+  return { pips, floatingUsd, floatingR, slUsd, exitPrice };
 }
 
 function getDailyStats(acc) {
@@ -985,17 +999,17 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
   );
 }
 
-function markPositionClosing(acc, pos, reasonLabel, targetClosePrice = null) {
+function triggerServerCloseAndQueueMt5(acc, pos, reasonLabel, targetClosePrice = null) {
   if (!pos) return false;
-  const currentPrice = Number.isFinite(Number(targetClosePrice)) ? Number(targetClosePrice) : getCurrentPrice();
-  const { pips, floatingUsd, floatingR } = calcFloatingMetrics(acc, pos, currentPrice);
+  const fallbackPrice = Number.isFinite(Number(targetClosePrice)) ? Number(targetClosePrice) : getCurrentPrice();
+  const { pips, floatingUsd, floatingR, exitPrice } = calcFloatingMetrics(acc, pos, fallbackPrice);
   const alreadyClosing = pos.status === "CLOSING" || pos.lockStatus === "CLOSING";
 
   pos.status = "CLOSING";
   pos.lockStatus = "CLOSING";
-  pos.closeReason = reasonLabel || pos.closeReason || "CLOSE_REQUESTED";
+  pos.closeReason = reasonLabel || pos.closeReason || "SERVER_CLOSE";
   pos.closingRequestedAt = pos.closingRequestedAt || Date.now();
-  pos.closingPriceEstimate = Number(currentPrice.toFixed(2));
+  pos.closingPriceEstimate = Number(exitPrice.toFixed(2));
   pos.floatingUsd = Number(floatingUsd.toFixed(2));
   pos.floatingR = Number(floatingR.toFixed(2));
   pos.pair = FOCUSED_SYMBOL;
@@ -1010,13 +1024,20 @@ function markPositionClosing(acc, pos, reasonLabel, targetClosePrice = null) {
       symbol: FOCUSED_SYMBOL,
       brokerSymbol: XAU_SPEC.brokerSymbol,
       lot: Number(pos.lot || 0.01),
+      closePrice: pos.closingPriceEstimate,
       reason: pos.closeReason,
     });
     writeVpsLog(
       "INFO",
-      "CLOSING_POS",
-      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} ${pos.id} berstatus CLOSING (menunggu konfirmasi MT5)`,
-      { reason: pos.closeReason, price: pos.closingPriceEstimate }
+      "SERVER_CLOSE_SIGNAL",
+      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Sinyal CLOSE dikirim ke MT5 (${pos.side} ${pos.id})`,
+      {
+        reason: pos.closeReason,
+        entry: pos.entry,
+        exitPrice: pos.closingPriceEstimate,
+        pips: Number(pips.toFixed(1)),
+        floatingUsd: pos.floatingUsd,
+      }
     );
   }
 
@@ -1041,7 +1062,7 @@ function finalizeClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}, h
       : Number(
           confirmPayload.price !== undefined && !Number.isNaN(Number(confirmPayload.price))
             ? confirmPayload.price
-            : currentPrice
+            : getEffectiveExitPrice(acc.env, pos, currentPrice)
         );
 
   const calc = calcFloatingMetrics(acc, pos, actualClosePrice);
@@ -1111,7 +1132,7 @@ function monitorAccountPositions(acc) {
   const cfg = acc.riskConfig || {};
   const quickCloseEnabled = cfg.quickCloseEnabled !== false;
   const targetUsdPerSinglePos = Number(cfg.quickCloseUsd ?? 0.5);
-  const minQuickPips = Number(cfg.quickClosePips ?? 5.0);
+  const minQuickPips = Number(cfg.quickClosePips ?? 2.0);
   const maxLossUsdPerPos = Number(cfg.maxLossUsdPerPos ?? 0);
   const lockEnabled = Boolean(cfg.profitLockEnabled);
   const lockTriggerR = Number(cfg.lockTriggerR ?? 0.6);
@@ -1121,11 +1142,12 @@ function monitorAccountPositions(acc) {
   const stillOpen = [];
 
   for (const pos of acc.openPositions) {
-    const { pips, floatingUsd, floatingR } = calcFloatingMetrics(acc, pos, currentPrice);
+    const { pips, floatingUsd, floatingR, exitPrice } = calcFloatingMetrics(acc, pos, currentPrice);
     const entry = Number(pos.entry);
     const slPips = Math.max(0.5, Number(pos.slPips || cfg.slPipsDefault || spec.defaultSlPips));
     const slPoints = slPips / spec.pipsPerPoint;
-    const hardSlPrice = pos.side === "BUY" ? entry - slPoints : entry + slPoints;
+    const baseSlPrice = pos.side === "BUY" ? entry - slPoints : entry + slPoints;
+    const activeSlPrice = Number.isFinite(Number(pos.slCurrent)) ? Number(pos.slCurrent) : baseSlPrice;
     const tpPrice = Number(
       pos.tp ||
         (pos.side === "BUY"
@@ -1139,10 +1161,10 @@ function monitorAccountPositions(acc) {
         closeSinglePositionToJournal(
           acc,
           pos,
-          currentPrice,
+          exitPrice,
           Number(pips.toFixed(1)),
           Number(floatingUsd.toFixed(2)),
-          `${pos.closeReason || "CLOSE"}_TIMEOUT`,
+          `${pos.closeReason || "SERVER_CLOSE"}_TIMEOUT`,
           false
         );
         changed = true;
@@ -1158,14 +1180,17 @@ function monitorAccountPositions(acc) {
     }
 
     if (maxLossUsdPerPos > 0 && floatingUsd <= -Math.abs(maxLossUsdPerPos)) {
-      changed = markPositionClosing(acc, pos, "MAX_LOSS_PER_POS", currentPrice) || changed;
+      changed = triggerServerCloseAndQueueMt5(acc, pos, "MAX_LOSS_PER_POS", exitPrice) || changed;
       stillOpen.push(pos);
       continue;
     }
 
-    const hitSl = pos.side === "BUY" ? currentPrice <= hardSlPrice : currentPrice >= hardSlPrice;
+    const hitSl = pos.side === "BUY" ? exitPrice <= activeSlPrice : exitPrice >= activeSlPrice;
     if (hitSl) {
-      changed = markPositionClosing(acc, pos, "STOP_LOSS", hardSlPrice) || changed;
+      const reasonSl = pos.lockStatus && String(pos.lockStatus).startsWith("LOCKED")
+        ? `PROFIT_LOCK_HIT (${pos.lockStatus})`
+        : "STOP_LOSS";
+      changed = triggerServerCloseAndQueueMt5(acc, pos, reasonSl, activeSlPrice) || changed;
       stillOpen.push(pos);
       continue;
     }
@@ -1177,14 +1202,14 @@ function monitorAccountPositions(acc) {
       pips >= minQuickPips;
 
     if (hitSinglePosTp) {
-      changed = markPositionClosing(acc, pos, "TP_PER_POS", currentPrice) || changed;
+      changed = triggerServerCloseAndQueueMt5(acc, pos, "TP_PER_POS", exitPrice) || changed;
       stillOpen.push(pos);
       continue;
     }
 
-    const hitFullTp = pos.side === "BUY" ? currentPrice >= tpPrice : currentPrice <= tpPrice;
+    const hitFullTp = pos.side === "BUY" ? exitPrice >= tpPrice : exitPrice <= tpPrice;
     if (hitFullTp) {
-      changed = markPositionClosing(acc, pos, "TP_TARGET", tpPrice) || changed;
+      changed = triggerServerCloseAndQueueMt5(acc, pos, "TP_TARGET", tpPrice) || changed;
       stillOpen.push(pos);
       continue;
     }
@@ -1192,11 +1217,11 @@ function monitorAccountPositions(acc) {
     if (lockEnabled && lockTriggerR > lockSecureR && floatingR >= lockTriggerR) {
       const lockOffsetPoints = (lockSecureR * slPips) / spec.pipsPerPoint;
       const newSl = pos.side === "BUY" ? entry + lockOffsetPoints : entry - lockOffsetPoints;
-      if (pos.side === "BUY" && newSl > Number(pos.slCurrent)) {
+      if (pos.side === "BUY" && newSl > activeSlPrice) {
         pos.slCurrent = Number(newSl.toFixed(2));
         pos.lockStatus = `LOCKED +${lockSecureR}R`;
         changed = true;
-      } else if (pos.side === "SELL" && newSl < Number(pos.slCurrent)) {
+      } else if (pos.side === "SELL" && newSl < activeSlPrice) {
         pos.slCurrent = Number(newSl.toFixed(2));
         pos.lockStatus = `LOCKED +${lockSecureR}R`;
         changed = true;
@@ -1205,6 +1230,7 @@ function monitorAccountPositions(acc) {
       pos.lockStatus = "ACTIVE";
     }
 
+    pos.slCurrent = Number(activeSlPrice.toFixed(2));
     pos.status = pos.status || "OPEN";
     pos.pair = FOCUSED_SYMBOL;
     pos.timeframe = LOCKED_TF;
@@ -1253,8 +1279,8 @@ async function dispatchToExecutor(acc, pos) {
       pair: FOCUSED_SYMBOL,
       side: pos.side,
       entry: pos.entry,
-      sl: pos.slCurrent,
-      tp1: pos.tp,
+      sl: 0,
+      tp1: 0,
     });
   } finally {
     if (prevAccountId !== undefined) process.env.METAAPI_ACCOUNT_ID = prevAccountId;
@@ -1361,14 +1387,15 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
     acc.openPositions.push(pos);
     created.push(pos);
 
+    // Kirim OPEN ke MT5 tanpa SL/TP di broker; SL/TP dipantau oleh server website
     queueMt5Command(acc.env, {
       action: "OPEN",
       side: pos.side,
       symbol: FOCUSED_SYMBOL,
       brokerSymbol: spec.brokerSymbol,
       lot: pos.lot,
-      slPips: pos.slPips,
-      tpPips: pos.tpPips,
+      slPips: 0,
+      tpPips: 0,
       orderId: pos.id,
     });
   }
@@ -1939,14 +1966,14 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, { ok: true, closingCount: 0, ...buildStateResponsePayload(targetEnv, "5") });
         }
         for (const pos of acc.openPositions) {
-          markPositionClosing(acc, pos, "MANUAL_CLOSE_ALL", currentPrice);
+          triggerServerCloseAndQueueMt5(acc, pos, "MANUAL_CLOSE_ALL", currentPrice);
         }
       } else {
         const pos = acc.openPositions.find((p) => p.id === targetId);
         if (!pos) {
           return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", ...buildStateResponsePayload(targetEnv, "5") });
         }
-        markPositionClosing(acc, pos, "MANUAL_CLOSE", currentPrice);
+        triggerServerCloseAndQueueMt5(acc, pos, "MANUAL_CLOSE", currentPrice);
       }
 
       saveStateToDisk(true);
@@ -2083,6 +2110,13 @@ const server = http.createServer(async (req, res) => {
       const acc = getAccount(targetEnv);
       lastMt5HeartbeatAt[targetEnv] = Date.now();
       lastMt5SymbolTickAt = Date.now();
+
+      if (body.bid !== undefined && !Number.isNaN(Number(body.bid))) {
+        latestQuoteByEnv[targetEnv].bid = Number(body.bid);
+      }
+      if (body.ask !== undefined && !Number.isNaN(Number(body.ask))) {
+        latestQuoteByEnv[targetEnv].ask = Number(body.ask);
+      }
 
       const confirmedClosed = processMt5CloseConfirmations(acc, body);
 

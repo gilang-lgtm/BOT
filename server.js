@@ -14,6 +14,7 @@ const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
 const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
 const LOCKED_TF = "M5";
+let barsAreReal = false; // true setelah EA mengirim candle asli dari MT5
 const FOCUSED_SYMBOL = "XAU/USD";
 
 function resolveStateFilePath() {
@@ -176,7 +177,7 @@ function createInitialBars(basePriceOverride = null, count = 80) {
 function ensureBarsCurrentTime(bars, fallbackPrice) {
   const nowSec = Math.floor(Date.now() / 1000);
   const lastBar = Array.isArray(bars) && bars.length > 0 ? bars[bars.length - 1] : null;
-  if (!lastBar || Math.abs(nowSec - Number(lastBar.time || 0)) > 1800) {
+  if (!lastBar || (!barsAreReal && Math.abs(nowSec - Number(lastBar.time || 0)) > 1800)) {
     return createInitialBars(fallbackPrice, 80);
   }
   return bars;
@@ -1906,7 +1907,47 @@ const server = http.createServer(async (req, res) => {
         livePrice: getCurrentPrice(),
         aiEvaluation: getSymbolEval(),
         commands: queuedCommands,
+        needHistory: !barsAreReal,
       });
+    }
+
+    if (req.method === "POST" && pathname === "/api/mt5/history") {
+      const body = await readJsonBody(req);
+
+      if (MT5_BRIDGE_TOKEN) {
+        const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
+        if (incomingToken !== MT5_BRIDGE_TOKEN) {
+          return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
+        }
+      }
+
+      const src = Array.isArray(body.bars) ? body.bars : [];
+      const clean = src
+        .map((b) => ({
+          time: Math.floor(Number(b.time)),
+          open: Number(Number(b.open).toFixed(2)),
+          high: Number(Number(b.high).toFixed(2)),
+          low: Number(Number(b.low).toFixed(2)),
+          close: Number(Number(b.close).toFixed(2)),
+        }))
+        .filter((b) => [b.time, b.open, b.high, b.low, b.close].every(Number.isFinite) && b.time > 0 && b.low > 10 && b.high >= b.low)
+        .sort((a, b) => a.time - b.time)
+        .slice(-200);
+
+      if (clean.length < 30) {
+        return sendJson(res, 400, { ok: false, message: "Candle terlalu sedikit atau tidak valid", received: src.length });
+      }
+
+      state.bars = clean;
+      state.barsBySymbol = { [FOCUSED_SYMBOL]: clean };
+      barsAreReal = true;
+      const lastClose = clean[clean.length - 1].close;
+      const evalM5 = evaluateM5ScalpSetup(clean, lastClose);
+      state.aiEvaluation = evalM5;
+      state.evalBySymbol = { [FOCUSED_SYMBOL]: evalM5 };
+      saveStateToDisk();
+      writeVpsLog("INFO", "MT5_HISTORY", `Candle asli dari MT5 diterima: ${clean.length} bar M5`, { last: lastClose });
+      return sendJson(res, 200, { ok: true, count: clean.length });
     }
 
     return sendJson(res, 404, { ok: false, message: "Endpoint tidak ditemukan" });

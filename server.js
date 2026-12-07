@@ -1285,8 +1285,7 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE") {
     const mt5SymRecent = Date.now() - lastMt5SymbolTickAt < 10000;
     const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
     if (
-      !mt5SymRecent &&
-      !mt5Recent &&
+      (!mt5SymRecent || mt5Recent) &&
       acc.isAutoExec &&
       !acc.isPaused &&
       acc.openPositions.length === 0 &&

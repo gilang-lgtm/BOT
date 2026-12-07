@@ -2,6 +2,7 @@ import http from "http";
 import fs from "fs";
 import path from "path";
 import { URL, fileURLToPath } from "url";
+import { WebSocketServer, WebSocket } from "ws";
 import { makeExecutor } from "./executor.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -13,6 +14,7 @@ const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicantik")
 const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
 const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
+const WS_BROADCAST_MIN_INTERVAL_MS = Math.max(50, Number(process.env.WS_BROADCAST_MIN_INTERVAL_MS || 120));
 const LOCKED_TF = "M5";
 let barsAreReal = false; // true setelah EA mengirim candle asli dari MT5
 const FOCUSED_SYMBOL = "XAU/USD";
@@ -87,14 +89,6 @@ const XAU_SPEC = {
   simDrift: 1.1,
   simStep: 0.08,
 };
-
-function normalizeSymbol() {
-  return FOCUSED_SYMBOL;
-}
-
-function getSymbolSpec() {
-  return XAU_SPEC;
-}
 
 function normalizeEnv(rawEnv) {
   const val = String(rawEnv || "").trim().toLowerCase();
@@ -316,6 +310,10 @@ let diskSaveTimer = null;
 let priceWs = null;
 let wsReconnectTimer = null;
 let isShuttingDown = false;
+
+let wss = null;
+let lastWsBroadcastAt = 0;
+let wsBroadcastTimer = null;
 
 function queueMt5Command(env, cmdObj) {
   const targetEnv = normalizeEnv(env);
@@ -1231,6 +1229,7 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
   state.evalBySymbol = { [FOCUSED_SYMBOL]: state.aiEvaluation };
 
   saveStateToDisk(true);
+  broadcastStateToClients(acc.env, true);
   writeVpsLog("INFO", "OPEN_POS", `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Membuka ${created.length} posisi ${side} (${sourceMode})`, {
     entry: Number(entryPrice.toFixed(2)),
     lot,
@@ -1301,6 +1300,7 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE") {
 
   monitorAllAccountsPositions();
   saveStateToDisk(false);
+  broadcastStateToClients(state.activeEnv, false);
 }
 
 function connectRealtimePriceWebSocket() {
@@ -1485,6 +1485,7 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
 
   return {
     ok: true,
+    type: "state",
     tf: "5",
     timeframe: LOCKED_TF,
     broker: "exness",
@@ -1503,7 +1504,57 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
     },
     bars,
     state: flatState,
+    ts: Date.now(),
   };
+}
+
+function sendWsPayloadToClient(ws, env, options = {}) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    const clientEnv = normalizeEnv(env || ws.clientEnv || state.activeEnv || "demo");
+    const clientDate = options.date || ws.clientDate || "ALL";
+    const payload = buildStateResponsePayload(clientEnv, "5", {
+      date: clientDate,
+      includeArchive: true,
+    });
+    ws.send(JSON.stringify(payload));
+  } catch (err) {
+    writeVpsLog("ERROR", "WS_SEND", "Gagal mengirim payload ke klien WebSocket", { error: err.message });
+  }
+}
+
+function flushWsBroadcast(envOverride = null) {
+  lastWsBroadcastAt = Date.now();
+  if (wsBroadcastTimer) {
+    clearTimeout(wsBroadcastTimer);
+    wsBroadcastTimer = null;
+  }
+  if (!wss || !wss.clients || wss.clients.size === 0) return;
+
+  wss.clients.forEach((client) => {
+    if (client.readyState === WebSocket.OPEN) {
+      const targetEnv = envOverride || client.clientEnv || state.activeEnv || "demo";
+      sendWsPayloadToClient(client, targetEnv, { date: client.clientDate || "ALL" });
+    }
+  });
+}
+
+function broadcastStateToClients(envOverride = null, immediate = false) {
+  if (!wss || !wss.clients || wss.clients.size === 0) return;
+  if (immediate) {
+    flushWsBroadcast(envOverride);
+    return;
+  }
+  const elapsed = Date.now() - lastWsBroadcastAt;
+  if (elapsed >= WS_BROADCAST_MIN_INTERVAL_MS) {
+    flushWsBroadcast(envOverride);
+    return;
+  }
+  if (!wsBroadcastTimer) {
+    wsBroadcastTimer = setTimeout(() => {
+      flushWsBroadcast(envOverride);
+    }, Math.max(20, WS_BROADCAST_MIN_INTERVAL_MS - elapsed));
+  }
 }
 
 function sendJson(res, statusCode, payload) {
@@ -1592,6 +1643,7 @@ const server = http.createServer(async (req, res) => {
       state.activeSymbol = FOCUSED_SYMBOL;
       state.timeframe = LOCKED_TF;
       saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
       return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
 
@@ -1610,6 +1662,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
       writeVpsLog("INFO", "BROKER_ENV", `Akun Exness aktif diubah ke ${targetEnv.toUpperCase()} (${FOCUSED_SYMBOL})`, {
         balance: acc.balance,
         syncBalanceFromBroker: acc.syncBalanceFromBroker,
@@ -1687,6 +1740,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
       writeVpsLog("INFO", "SETTINGS", `[${targetEnv.toUpperCase()}] [${FOCUSED_SYMBOL}] Konfigurasi disimpan`, {
         initialBalance: acc.initialBalance,
         balance: acc.balance,
@@ -1704,6 +1758,7 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.isAutoExec === "boolean") acc.isAutoExec = body.isAutoExec;
       if (typeof body.isPaused === "boolean") acc.isPaused = body.isPaused;
       saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
       writeVpsLog("INFO", "MODE", `[${targetEnv.toUpperCase()}] Mode eksekusi diubah`, {
         isAutoExec: acc.isAutoExec,
         isPaused: acc.isPaused,
@@ -1746,6 +1801,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
       return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
 
@@ -1769,6 +1825,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
       writeVpsLog("INFO", "JOURNAL_DELETE", `[${targetEnv.toUpperCase()}] Menghapus transaksi ${targetId}`);
       return sendJson(res, 200, {
         ok: true,
@@ -1818,6 +1875,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
       writeVpsLog("WARN", "JOURNAL_RESET", `[${targetEnv.toUpperCase()}] Saldo di-set ke ${cleanBalance} (arsip=${acc.archivedJournal.length})`);
       return sendJson(res, 200, {
         ok: true,
@@ -1857,6 +1915,7 @@ const server = http.createServer(async (req, res) => {
 
       acc.journal = replaceExisting ? normalized : [...normalized, ...acc.journal];
       saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
       writeVpsLog("INFO", "IMPORT_BT", `[${targetEnv.toUpperCase()}] Mengimpor ${normalized.length} data backtest XAU/USD`, { replaceExisting });
       return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(targetEnv, "5") });
     }
@@ -1889,6 +1948,7 @@ const server = http.createServer(async (req, res) => {
         applyIncomingPrice(Number(body.price), feedLabel);
       } else {
         monitorAllAccountsPositions();
+        broadcastStateToClients(targetEnv, false);
       }
 
       const queuedCommands = Array.isArray(pendingMt5Commands[targetEnv]) ? [...pendingMt5Commands[targetEnv]] : [];
@@ -1945,6 +2005,7 @@ const server = http.createServer(async (req, res) => {
       state.aiEvaluation = evalM5;
       state.evalBySymbol = { [FOCUSED_SYMBOL]: evalM5 };
       saveStateToDisk();
+      broadcastStateToClients(state.activeEnv, true);
       writeVpsLog("INFO", "MT5_HISTORY", `Candle asli dari MT5 diterima: ${clean.length} bar M5`, { last: lastClose });
       return sendJson(res, 200, { ok: true, count: clean.length });
     }
@@ -1956,11 +2017,36 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+wss = new WebSocketServer({ server, path: "/ws" });
+wss.on("connection", (ws, req) => {
+  const reqUrl = new URL(req.url || "/ws", `http://${req.headers.host || "localhost"}`);
+  ws.clientEnv = normalizeEnv(reqUrl.searchParams.get("env") || state.activeEnv || "demo");
+  ws.clientDate = reqUrl.searchParams.get("date") || "ALL";
+
+  sendWsPayloadToClient(ws, ws.clientEnv, { date: ws.clientDate });
+
+  ws.on("message", (raw) => {
+    try {
+      const msg = JSON.parse(String(raw));
+      if (msg?.type === "ping") {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+        }
+      } else if (msg?.type === "subscribe") {
+        if (msg.env) ws.clientEnv = normalizeEnv(msg.env);
+        if (msg.date !== undefined) ws.clientDate = String(msg.date || "ALL");
+        sendWsPayloadToClient(ws, ws.clientEnv, { date: ws.clientDate });
+      }
+    } catch {}
+  });
+});
+
 loadStateFromDisk();
 writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
   broker: "exness",
   symbol: FOCUSED_SYMBOL,
   timeframe: LOCKED_TF,
+  wsPath: "/ws",
   stateFile: STATE_FILE_PATH,
   executionMode: EXECUTION_MODE,
   feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
@@ -1979,11 +2065,15 @@ process.on("SIGTERM", () => {
   isShuttingDown = true;
   saveStateToDisk(true);
   if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+  if (wsBroadcastTimer) clearTimeout(wsBroadcastTimer);
   if (priceWs) {
     try { priceWs.close(); } catch {}
+  }
+  if (wss) {
+    try { wss.close(); } catch {}
   }
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT} (Fokus ${FOCUSED_SYMBOL} ${LOCKED_TF})`);
+  writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT} (HTTP + WS /ws • ${FOCUSED_SYMBOL} ${LOCKED_TF})`);
 });

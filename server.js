@@ -15,7 +15,7 @@ const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
 const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
 const WS_BROADCAST_MIN_INTERVAL_MS = Math.max(50, Number(process.env.WS_BROADCAST_MIN_INTERVAL_MS || 120));
-const CLOSE_CONFIRM_TIMEOUT_MS = Math.max(3000, Number(process.env.CLOSE_CONFIRM_TIMEOUT_MS || 15000));
+const CLOSE_CONFIRM_TIMEOUT_MS = Math.max(5000, Number(process.env.CLOSE_CONFIRM_TIMEOUT_MS || 30000));
 const LOCKED_TF = "M5";
 let barsAreReal = false; // true setelah EA mengirim candle asli dari MT5
 const FOCUSED_SYMBOL = "XAU/USD";
@@ -75,7 +75,7 @@ const XAU_SPEC = {
   symbol: FOCUSED_SYMBOL,
   brokerSymbol: process.env.BROKER_SYMBOL_XAU || process.env.BROKER_SYMBOL || "XAUUSDm",
   finnhubSymbol: process.env.FINNHUB_SYMBOL_XAU || "OANDA:XAU_USD",
-  defaultPrice: 3630.4,
+  defaultPrice: 3762.4,
   pipsPerPoint: 10,
   usdPerPointPerLot: 100,
   defaultSpreadPips: 1.8,
@@ -87,8 +87,8 @@ const XAU_SPEC = {
   swingNearTol: 0.15,
   minBodySize: 0.15,
   minWickSize: 0.25,
-  simDrift: 1.1,
-  simStep: 0.08,
+  simDrift: 0.6,
+  simStep: 0.05,
 };
 
 function normalizeEnv(rawEnv) {
@@ -183,7 +183,7 @@ const DEFAULT_RISK_CONFIG = {
   fixedLot: 0.01,
   riskPercent: 1.0,
   maxLot: 0.5,
-  entriesPerSignal: 2,
+  entriesPerSignal: 1,
   quickCloseEnabled: true,
   quickClosePips: 5.0,
   quickCloseUsd: 0.5,
@@ -195,7 +195,7 @@ const DEFAULT_RISK_CONFIG = {
   maxDailyLossR: 3.0,
   maxDailyLossPct: 5.0,
   maxConsecLoss: 3,
-  maxOpenTrades: 10,
+  maxOpenTrades: 5,
   profitLockEnabled: true,
   lockTriggerR: 0.6,
   lockSecureR: 0.3,
@@ -315,6 +315,12 @@ let isShuttingDown = false;
 let wss = null;
 let lastWsBroadcastAt = 0;
 let wsBroadcastTimer = null;
+
+function isMt5ActiveForEnv(envName) {
+  const targetEnv = normalizeEnv(envName);
+  const now = Date.now();
+  return now - lastMt5SymbolTickAt < 12000 || now - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
+}
 
 function queueMt5Command(env, cmdObj) {
   const targetEnv = normalizeEnv(env);
@@ -885,7 +891,7 @@ function checkGuards(acc) {
     if (consecLosses >= Number(rCfg.maxConsecLoss || 3)) {
       return { blocked: true, reason: `Max SL Beruntun (${consecLosses}x SL)` };
     }
-    if (acc.openPositions.length >= Number(rCfg.maxOpenTrades || 10)) {
+    if (acc.openPositions.length >= Number(rCfg.maxOpenTrades || 5)) {
       return { blocked: true, reason: `Max Posisi Aktif (${acc.openPositions.length}/${rCfg.maxOpenTrades})` };
     }
   }
@@ -917,7 +923,7 @@ function computeLot(acc, slPips) {
   return Number(Math.max(0.01, lot).toFixed(2));
 }
 
-function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, reasonLabel) {
+function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, reasonLabel, syncFromBroker = false) {
   const spec = XAU_SPEC;
   const lot = Number(pos.lot || 0.01);
   const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || spec.defaultSlPips));
@@ -926,11 +932,13 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
   const roundedUsd = Number(realizedUsd.toFixed(2));
   const realizedR = Number((roundedUsd / slUsd).toFixed(2));
 
-  acc.balance = Number((Number(acc.balance) + roundedUsd).toFixed(2));
-  acc.equity = Number((Number(acc.equity ?? acc.balance) + roundedUsd).toFixed(2));
-  if (acc.syncBalanceFromBroker !== false && acc.brokerAccount) {
-    acc.brokerAccount.balance = acc.balance;
-    acc.brokerAccount.equity = acc.equity;
+  if (!syncFromBroker) {
+    acc.balance = Number((Number(acc.balance) + roundedUsd).toFixed(2));
+    acc.equity = Number((Number(acc.equity ?? acc.balance) + roundedUsd).toFixed(2));
+    if (acc.syncBalanceFromBroker !== false && acc.brokerAccount) {
+      acc.brokerAccount.balance = acc.balance;
+      acc.brokerAccount.equity = acc.equity;
+    }
   }
 
   acc.journal.unshift({
@@ -1015,7 +1023,7 @@ function markPositionClosing(acc, pos, reasonLabel, targetClosePrice = null) {
   return !alreadyClosing;
 }
 
-function finalizeClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}) {
+function finalizeClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}, hasBrokerBalanceInPayload = false) {
   const idx = acc.openPositions.findIndex((p) => {
     if (!p) return false;
     if (matcher.orderId && String(p.id) === String(matcher.orderId)) return true;
@@ -1050,13 +1058,22 @@ function finalizeClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}) {
         : calc.floatingUsd;
 
   const reasonLabel = String(confirmPayload.closeReason || pos.closeReason || "MT5_CONFIRMED_CLOSE");
-  closeSinglePositionToJournal(acc, pos, actualClosePrice, actualPips, actualProfitUsd, reasonLabel);
+  closeSinglePositionToJournal(
+    acc,
+    pos,
+    actualClosePrice,
+    actualPips,
+    actualProfitUsd,
+    reasonLabel,
+    hasBrokerBalanceInPayload && acc.syncBalanceFromBroker !== false
+  );
   return pos;
 }
 
 function processMt5CloseConfirmations(acc, body = {}) {
   let closedAny = false;
   const list = [];
+  const hasBrokerBalance = body.balance !== undefined && !Number.isNaN(Number(body.balance));
 
   if (Array.isArray(body.closedPositions)) list.push(...body.closedPositions);
   if (Array.isArray(body.closedOrders)) list.push(...body.closedOrders);
@@ -1079,7 +1096,8 @@ function processMt5CloseConfirmations(acc, body = {}) {
     const finalized = finalizeClosedPositionFromMt5(
       acc,
       { orderId: item.orderId || item.id, ticket: item.ticket || item.mt5Ticket },
-      item
+      item,
+      hasBrokerBalance
     );
     if (finalized) closedAny = true;
   }
@@ -1124,7 +1142,8 @@ function monitorAccountPositions(acc) {
           currentPrice,
           Number(pips.toFixed(1)),
           Number(floatingUsd.toFixed(2)),
-          `${pos.closeReason || "CLOSE"}_TIMEOUT`
+          `${pos.closeReason || "CLOSE"}_TIMEOUT`,
+          false
         );
         changed = true;
         continue;
@@ -1252,6 +1271,11 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
   const spec = XAU_SPEC;
   const evalObj = getSymbolEval();
   const entryPrice = getCurrentPrice();
+  const score = Number(scoreOverride ?? evalObj.score ?? 75);
+
+  if (sourceMode === "AUTO_M5" && score < MIN_AI_SCORE) {
+    return { ok: false, blocked: true, reason: `Skor AI di bawah minimum (${score} < ${MIN_AI_SCORE})` };
+  }
 
   if (side === "SKIP") {
     acc.journal.unshift({
@@ -1265,7 +1289,7 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
       slPips: 0,
       tpPips: 0,
       pips: 0,
-      score: Number(scoreOverride ?? evalObj.score ?? 50),
+      score,
       r: 0,
       profitUsd: 0,
       date: getTodayIsoWib(),
@@ -1283,7 +1307,7 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
   }
 
   const cfg = acc.riskConfig;
-  const maxOpen = Number(cfg.maxOpenTrades || 10);
+  const maxOpen = Number(cfg.maxOpenTrades || 5);
   const availableSlots = Math.max(0, maxOpen - acc.openPositions.length);
   if (availableSlots <= 0) {
     return { ok: false, blocked: true, reason: `Max Posisi Aktif (${maxOpen})` };
@@ -1291,12 +1315,11 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
 
   const entriesCount = Math.min(
     availableSlots,
-    Math.max(1, Number(customEntries ?? cfg.entriesPerSignal ?? 2))
+    Math.max(1, Number(customEntries ?? cfg.entriesPerSignal ?? 1))
   );
   const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? spec.defaultSlPips));
   const tpPips = Number((slPips * Number(cfg.rrTarget || 1.5)).toFixed(1));
   const lot = computeLot(acc, slPips);
-  const score = Number(scoreOverride ?? evalObj.score ?? 75);
 
   const slDelta = slPips / spec.pipsPerPoint;
   const tpDelta = tpPips / spec.pipsPerPoint;
@@ -1414,10 +1437,7 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE") {
 
   for (const envName of ["demo", "real"]) {
     const acc = getAccount(envName);
-    const mt5SymRecent = Date.now() - lastMt5SymbolTickAt < 10000;
-    const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
     if (
-      (!mt5SymRecent || mt5Recent) &&
       acc.isAutoExec &&
       !acc.isPaused &&
       acc.openPositions.length === 0 &&
@@ -1481,7 +1501,7 @@ function connectRealtimePriceWebSocket() {
             }
           }
         }
-        if (latest && Date.now() - lastMt5SymbolTickAt >= 10000) {
+        if (latest && !isMt5ActiveForEnv(state.activeEnv)) {
           lastWsTickAt = Date.now();
           applyIncomingPrice(latest.price, "FINNHUB_WS");
         }
@@ -1507,7 +1527,7 @@ async function fetchRealtimeRestBackup() {
   if (!LIVE_PRICE_API_KEY) return;
   const activeAcc = getAccount(state.activeEnv);
   if (activeAcc.isPaused) return;
-  if (Date.now() - lastMt5SymbolTickAt < 10000) return;
+  if (isMt5ActiveForEnv(activeAcc.env)) return;
   if (Date.now() - lastWsTickAt < 1500) return;
 
   try {
@@ -1530,11 +1550,10 @@ function advanceMarketTick() {
   if (activeAcc.isPaused) return;
 
   const spec = XAU_SPEC;
-  const mt5SymRecent = Date.now() - lastMt5SymbolTickAt < 10000;
-  const mt5Recent = Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000;
+  const mt5Recent = isMt5ActiveForEnv(activeAcc.env);
   const freshExternalTick = Date.now() - lastExternalLiveAt < 4000;
 
-  if (!mt5SymRecent && !mt5Recent && !freshExternalTick) {
+  if (!mt5Recent && !freshExternalTick) {
     const prevPrice = getCurrentPrice();
     const microStep = Math.sin(Date.now() / 1600) * (spec.simStep * 0.6) + (Math.random() - 0.5) * spec.simStep;
     const nextPrice = Number(Math.max(10, prevPrice + microStep).toFixed(2));
@@ -1576,11 +1595,9 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
 
   const displayedBalance = computeBalanceForDate(acc, filterDate);
 
-  const mt5Connected =
-    Date.now() - lastMt5SymbolTickAt < 12000 ||
-    Date.now() - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
+  const mt5Connected = isMt5ActiveForEnv(targetEnv);
   const isLiveFeedActive =
-    mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 15000);
+    mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 10000);
 
   const flatState = {
     broker: "exness",
@@ -1619,7 +1636,7 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
   return {
     ok: true,
     type: "state",
-    tf: "5",
+    tf: String(tf || "5"),
     timeframe: LOCKED_TF,
     broker: "exness",
     env: targetEnv,

@@ -1,919 +1,2342 @@
-//+------------------------------------------------------------------+
-//|                                           ExnessVpsBridgeEA.mq5  |
-//| Fokus XAU/USD & M5 | Scalp $0.50-$1.00 + Lock/Trail + Filters    |
-//+------------------------------------------------------------------+
-#property copyright "AI Trading Terminal"
-#property version   "2.80"
-#property strict
+import http from "http";
+import fs from "fs";
+import path from "path";
+import { URL, fileURLToPath } from "url";
+import { WebSocketServer, WebSocket } from "ws";
+import { makeExecutor } from "./executor.js";
 
-#include <Trade\Trade.mqh>
-CTrade trade;
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
-//--- Input Konfigurasi Koneksi & Eksekusi
-input string InpServerUrl      = "https://github-e1wji6.helipod.app/api/mt5/tick"; // URL VPS Node.js
-input string InpBridgeToken    = "281107";                                    // Samakan dengan MT5_BRIDGE_TOKEN di .env (opsional)
-input string InpAccountEnv     = "demo";                                // "demo" atau "real"
-input int    InpTickIntervalMs = 700;                                   // Interval kirim tick (ms) - stabil mengurangi HTTP 1003
-input int    InpMagicNumber    = 202605;                                // Magic Number khusus M5 XAU
-input int    InpSlippagePoints = 30;                                    // Toleransi slippage (points)
+const PORT = Number(process.env.PORT || 3000);
+const TERMINAL_EMAIL = String(process.env.TERMINAL_EMAIL || "jessicantik@gmail.com").trim().toLowerCase();
+const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicantik");
+const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
+const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
+const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
+const WS_BROADCAST_MIN_INTERVAL_MS = Math.max(30, Number(process.env.WS_BROADCAST_MIN_INTERVAL_MS || 60));
+const LOCKED_TF = "M5";
+let barsAreReal = false;
+const FOCUSED_SYMBOL = "XAU/USD";
 
-//--- Input SL & TP Langsung di MT5 (Target Scalp $0.50 - $1.00 @ 0.01 lot)
-input double InpDefaultSlPips  = 8.0;                                   // Jarak SL default (pips; 1 pip = 0.10 pada XAU)
-input double InpRiskRewardRatio= 1.0;                                   // Rasio TP terhadap SL (8p * 1.0 = 8p / $0.80; 1.25 = 10p / $1.00)
-input bool   InpUseServerSlTp  = false;                                 // false = pakai SL/TP input EA agar konsisten dengan scalp
+// Filter khusus scalping cepat ($0.50 - $1.00 @ 0.01 lot)
+const MAX_SCALP_SPREAD_PIPS = Number(process.env.MAX_SCALP_SPREAD_PIPS || 2.5);
+const MIN_SCALP_BODY_PIPS = Number(process.env.MIN_SCALP_BODY_PIPS || 2.5);
+const MIN_SCALP_BODY_RATIO = Number(process.env.MIN_SCALP_BODY_RATIO || 0.45);
 
-//--- Input Profit Lock & Trailing Stop di MT5 (Rapat untuk Scalp)
-input bool   InpProfitLockEnabled = true;                               // Aktifkan Profit Lock di MT5
-input double InpLockTriggerPips   = 3.5;                                // Profit tercapai (pips) untuk mengunci SL
-input double InpLockSecurePips    = 1.5;                                // Kunci SL minimal di atas/bawah entry (pips)
+function resolveStateFilePath() {
+  if (process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
+    return String(process.env.STATE_FILE_PATH).trim();
+  }
 
-input bool   InpTrailingStopEnabled = true;                             // Aktifkan Trailing Stop di MT5
-input double InpTrailingStartPips   = 5.0;                              // Mulai trailing setelah profit (pips)
-input double InpTrailingStepPips    = 2.5;                              // Jarak SL mengikuti harga saat trailing (pips)
-input double InpTrailingMinMovePips = 0.5;                              // Minimum kenaikan SL (pips) sebelum modify order
+  const candidates = [
+    "/data/terminal-state.json",
+    "/data/data/terminal-state.json",
+    "/mnt/data/terminal-state.json",
+    path.join(__dirname, "data", "terminal-state.json"),
+  ];
 
-//--- Input Filter Spread & Candle M5 Anti-Whipsaw
-input bool   InpEnableScalpFilters = true;                               // Aktifkan filter spread & candle M5 di EA
-input double InpMaxSpreadPips      = 2.5;                                // Maksimal spread diizinkan (pips)
-input double InpMinCandleBodyPips  = 2.5;                                // Minimal body candle M5 tertutup (pips)
-input double InpMinBodyRatio       = 0.45;                               // Minimal rasio body / range candle M5 (0.1 - 1.0)
-
-//--- Input Detail Indikator Visual M5
-input bool   InpShowEmaVisual  = true;                                  // Tampilkan indikator EMA di chart M5
-input int    InpEmaFastPeriod  = 9;                                     // Periode EMA Cepat
-input int    InpEmaMidPeriod   = 21;                                    // Periode EMA Menengah
-input int    InpEmaTrendPeriod = 50;                                    // Periode EMA Tren
-input bool   InpShowSwingLevels= true;                                  // Tampilkan garis Swing High & Low M5
-input int    InpSwingLookback  = 12;                                    // Jumlah candle M5 tertutup untuk swing
-
-//--- Konstanta Terkunci
-const string          LOCKED_SYMBOL_LABEL = "XAU/USD";
-const string          LOCKED_TF_LABEL     = "M5";
-const ENUM_TIMEFRAMES LOCKED_TF           = PERIOD_M5;
-
-const string OBJ_SWING_HIGH = "XAU_M5_SWING_HIGH";
-const string OBJ_SWING_LOW  = "XAU_M5_SWING_LOW";
-
-int      g_emaFastHandle  = INVALID_HANDLE;
-int      g_emaMidHandle   = INVALID_HANDLE;
-int      g_emaTrendHandle = INVALID_HANDLE;
-datetime g_lastHistoryAt  = 0;
-bool     g_isPolling      = false;
-
-const double PIP = 0.10; // 1 pip = 0.10 harga (0.01 lot * $0.10/pip = $0.10 per pip)
-
-string g_doneCmdKeys[];
-string g_doneOrderIds[];
-ulong  g_doneTickets[];
-
-string g_pendingCloseJson = "";
-
-bool IsXauSymbol(string sym)
-{
-   string upper = sym;
-   StringToUpper(upper);
-   return (StringFind(upper, "XAU") >= 0 || StringFind(upper, "GOLD") >= 0);
-}
-
-double GetMinBrokerStopDist()
-{
-   double point      = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
-   int    stopsLevel = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
-   return MathMax(point * (stopsLevel + 2), point * 10.0);
-}
-
-void CalcBrokerSlTp(bool isBuy, double entryPrice, double slPips, double tpPips, double &outSl, double &outTp)
-{
-   int    digits  = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
-   double minDist = GetMinBrokerStopDist();
-
-   double useSlPips = (slPips > 0.0) ? slPips : MathMax(0.5, InpDefaultSlPips);
-   double useTpPips = (tpPips > 0.0) ? tpPips : MathMax(0.5, useSlPips * MathMax(0.1, InpRiskRewardRatio));
-
-   double slDist = MathMax(minDist, useSlPips * PIP);
-   double tpDist = MathMax(minDist, useTpPips * PIP);
-
-   if(isBuy)
-   {
-      outSl = NormalizeDouble(entryPrice - slDist, digits);
-      outTp = NormalizeDouble(entryPrice + tpDist, digits);
-   }
-   else
-   {
-      outSl = NormalizeDouble(entryPrice + slDist, digits);
-      outTp = NormalizeDouble(entryPrice - tpDist, digits);
-   }
-}
-
-bool CanExecuteScalpEntry(double bid, double ask, string &blockReason)
-{
-   if(!InpEnableScalpFilters) return true;
-
-   double spreadPips = (ask - bid) / PIP;
-   if(spreadPips > InpMaxSpreadPips)
-   {
-      blockReason = StringFormat("Spread %.1fp > batas %.1fp", spreadPips, InpMaxSpreadPips);
-      return false;
-   }
-
-   double cOpen  = iOpen(_Symbol, LOCKED_TF, 1);
-   double cClose = iClose(_Symbol, LOCKED_TF, 1);
-   double cHigh  = iHigh(_Symbol, LOCKED_TF, 1);
-   double cLow   = iLow(_Symbol, LOCKED_TF, 1);
-
-   if(cOpen > 0.0 && cClose > 0.0 && cHigh >= cLow)
-   {
-      double bodyPips  = MathAbs(cClose - cOpen) / PIP;
-      double rangePts  = MathMax(SymbolInfoDouble(_Symbol, SYMBOL_POINT), cHigh - cLow);
-      double bodyRatio = MathAbs(cClose - cOpen) / rangePts;
-
-      if(bodyPips < InpMinCandleBodyPips)
-      {
-         blockReason = StringFormat("Body M5 %.1fp < min %.1fp", bodyPips, InpMinCandleBodyPips);
-         return false;
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+        return p;
       }
-      if(bodyRatio < InpMinBodyRatio)
-      {
-         blockReason = StringFormat("Body ratio %.0f%% < min %.0f%%", bodyRatio * 100.0, InpMinBodyRatio * 100.0);
-         return false;
-      }
-   }
+    } catch {}
+  }
 
-   return true;
+  for (const mountDir of ["/data", "/mnt/data"]) {
+    try {
+      if (fs.existsSync(mountDir) && fs.statSync(mountDir).isDirectory()) {
+        const entries = fs.readdirSync(mountDir, { withFileTypes: true });
+        const jsonFiles = entries
+          .filter((e) => e.isFile() && e.name.endsWith(".json") && !e.name.endsWith(".tmp"))
+          .map((e) => {
+            const full = path.join(mountDir, e.name);
+            return { full, mtime: fs.statSync(full).mtimeMs };
+          })
+          .sort((a, b) => b.mtime - a.mtime);
+
+        if (jsonFiles.length > 0) {
+          return jsonFiles[0].full;
+        }
+        return path.join(mountDir, "terminal-state.json");
+      }
+    } catch {}
+  }
+
+  return path.join(__dirname, "data", "terminal-state.json");
 }
 
-void ManageProfitLockAndTrailing()
-{
-   if(!InpProfitLockEnabled && !InpTrailingStopEnabled) return;
-   if(!IsXauSymbol(_Symbol)) return;
+const STATE_FILE_PATH = resolveStateFilePath();
+const LOG_FILE_PATH = process.env.LOG_FILE_PATH || path.join(path.dirname(STATE_FILE_PATH), "terminal-events.log");
+const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
 
-   int    digits  = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
-   double minDist = GetMinBrokerStopDist();
-   double bid     = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double ask     = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+const LIVE_PRICE_API_KEY = String(process.env.FINNHUB_API_KEY || "").trim();
+const LIVE_POLL_INTERVAL_MS = Math.max(1500, Number(process.env.LIVE_POLL_INTERVAL_MS || 2500));
+const EXECUTION_MODE = String(process.env.EXECUTION_MODE || process.env.EXECUTION || "paper").trim().toLowerCase();
 
-   if(bid <= 0.0 || ask <= 0.0) return;
+const XAU_SPEC = {
+  symbol: FOCUSED_SYMBOL,
+  brokerSymbol: process.env.BROKER_SYMBOL_XAU || process.env.BROKER_SYMBOL || "XAUUSDm",
+  finnhubSymbol: process.env.FINNHUB_SYMBOL_XAU || "OANDA:XAU_USD",
+  defaultPrice: 3762.4,
+  pipsPerPoint: 10,
+  usdPerPointPerLot: 100,
+  defaultSpreadPips: 1.8,
+  defaultSlPips: 8.0,
+  defaultQuickClosePips: 5.0,
+  maxSpreadPips: MAX_SCALP_SPREAD_PIPS,
+  emaGapThreshold: 0.06,
+  emaPullbackTol: 0.15,
+  swingNearTol: 0.15,
+  minBodySize: 0.25,
+  minWickSize: 0.25,
+  simDrift: 0.6,
+  simStep: 0.05,
+};
 
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((int)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
-
-      long posType = PositionGetInteger(POSITION_TYPE);
-      bool isBuy   = (posType == POSITION_TYPE_BUY);
-      if(!isBuy && posType != POSITION_TYPE_SELL) continue;
-
-      double openPrice  = PositionGetDouble(POSITION_PRICE_OPEN);
-      double curSl      = PositionGetDouble(POSITION_SL);
-      double curTp      = PositionGetDouble(POSITION_TP);
-      double curPrice   = isBuy ? bid : ask;
-
-      double profitPips = isBuy ? ((curPrice - openPrice) / PIP) : ((openPrice - curPrice) / PIP);
-      if(profitPips <= 0.0) continue;
-
-      double desiredSl = curSl;
-      string modeTag   = "";
-
-      if(InpProfitLockEnabled && profitPips >= InpLockTriggerPips)
-      {
-         double secureDist = MathMax(minDist, MathMax(0.1, InpLockSecurePips) * PIP);
-         double lockSl     = isBuy
-                             ? NormalizeDouble(openPrice + secureDist, digits)
-                             : NormalizeDouble(openPrice - secureDist, digits);
-
-         if(isBuy)
-         {
-            if(lockSl < curPrice - minDist && (curSl == 0.0 || lockSl > curSl))
-            {
-               desiredSl = lockSl;
-               modeTag   = "PROFIT_LOCK";
-            }
-         }
-         else
-         {
-            if(lockSl > curPrice + minDist && (curSl == 0.0 || lockSl < curSl))
-            {
-               desiredSl = lockSl;
-               modeTag   = "PROFIT_LOCK";
-            }
-         }
-      }
-
-      if(InpTrailingStopEnabled && profitPips >= InpTrailingStartPips)
-      {
-         double trailDist = MathMax(minDist, MathMax(0.5, InpTrailingStepPips) * PIP);
-         double trailSl   = isBuy
-                              ? NormalizeDouble(curPrice - trailDist, digits)
-                              : NormalizeDouble(curPrice + trailDist, digits);
-
-         if(isBuy)
-         {
-            if(trailSl < curPrice - minDist && (desiredSl == 0.0 || trailSl > desiredSl))
-            {
-               desiredSl = trailSl;
-               modeTag   = "TRAILING_STOP";
-            }
-         }
-         else
-         {
-            if(trailSl > curPrice + minDist && (desiredSl == 0.0 || trailSl < desiredSl))
-            {
-               desiredSl = trailSl;
-               modeTag   = "TRAILING_STOP";
-            }
-         }
-      }
-
-      if(desiredSl > 0.0 && desiredSl != curSl)
-      {
-         double minMovePrice = MathMax(SymbolInfoDouble(_Symbol, SYMBOL_POINT), MathMax(0.1, InpTrailingMinMovePips) * PIP);
-         double movedDist    = (curSl > 0.0) ? MathAbs(desiredSl - curSl) : MathAbs(desiredSl - openPrice);
-
-         if(curSl == 0.0 || movedDist >= minMovePrice)
-         {
-            bool validSide = isBuy ? (desiredSl < curPrice - minDist) : (desiredSl > curPrice + minDist);
-            if(validSide)
-            {
-               if(trade.PositionModify(ticket, desiredSl, curTp))
-               {
-                  PrintFormat("[BRIDGE] %s #%I64u (%s) | Profit: %.1f pips | SL: %.2f -> %.2f",
-                              modeTag, ticket, isBuy ? "BUY" : "SELL", profitPips, curSl, desiredSl);
-               }
-               else
-               {
-                  PrintFormat("[BRIDGE] Gagal %s #%I64u: %d - %s",
-                              modeTag, ticket, trade.ResultRetcode(), trade.ResultRetcodeDescription());
-               }
-            }
-         }
-      }
-   }
+function normalizeEnv(rawEnv) {
+  const val = String(rawEnv || "").trim().toLowerCase();
+  return val === "real" ? "real" : "demo";
 }
 
-double GetHandleValue(int handle, int shift = 1)
-{
-   if(handle == INVALID_HANDLE) return 0.0;
-   double buf[];
-   ArraySetAsSeries(buf, true);
-   if(CopyBuffer(handle, 0, shift, 1, buf) == 1)
-   {
-      return buf[0];
-   }
-   return 0.0;
+function getTodayIsoWib() {
+  return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
 }
 
-bool CalcM5SwingLevels(double &swingHigh, double &swingLow)
-{
-   int lookback = MathMax(3, InpSwingLookback);
-   int hiIdx = iHighest(_Symbol, LOCKED_TF, MODE_HIGH, lookback, 1);
-   int loIdx = iLowest(_Symbol, LOCKED_TF, MODE_LOW, lookback, 1);
-   if(hiIdx < 0 || loIdx < 0) return false;
-
-   swingHigh = iHigh(_Symbol, LOCKED_TF, hiIdx);
-   swingLow  = iLow(_Symbol, LOCKED_TF, loIdx);
-   return (swingHigh > 0 && swingLow > 0);
+function getNowTimeWib() {
+  return new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false }).slice(0, 5);
 }
 
-void UpdateSwingLines(double swingHigh, double swingLow)
-{
-   long chartId = ChartID();
-   if(!InpShowSwingLevels || swingHigh <= 0 || swingLow <= 0)
-   {
-      ObjectDelete(chartId, OBJ_SWING_HIGH);
-      ObjectDelete(chartId, OBJ_SWING_LOW);
+function getTimestampWibFull() {
+  return new Date().toLocaleString("id-ID", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+function writeVpsLog(level, category, message, meta = null) {
+  const ts = getTimestampWibFull();
+  const metaStr = meta && typeof meta === "object" ? ` ${JSON.stringify(meta)}` : "";
+  const line = `[${ts} WIB] [${level.toUpperCase()}] [${category}] ${message}${metaStr}`;
+
+  if (level.toUpperCase() === "ERROR") {
+    console.error(line);
+  } else {
+    console.log(line);
+  }
+
+  try {
+    const logDir = path.dirname(LOG_FILE_PATH);
+    if (!fs.existsSync(logDir)) {
+      fs.mkdirSync(logDir, { recursive: true });
+    }
+    if (fs.existsSync(LOG_FILE_PATH)) {
+      const stat = fs.statSync(LOG_FILE_PATH);
+      if (stat.size >= MAX_LOG_BYTES) {
+        const archivePath = `${LOG_FILE_PATH}.prev`;
+        if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath);
+        fs.renameSync(LOG_FILE_PATH, archivePath);
+      }
+    }
+    fs.appendFileSync(LOG_FILE_PATH, `${line}\n`, "utf8");
+  } catch (err) {
+    console.error(`[${ts} WIB] [ERROR] [LOG_FILE] Gagal menulis log ke disk: ${err.message}`);
+  }
+}
+
+function createInitialBars(basePriceOverride = null, count = 80) {
+  const spec = XAU_SPEC;
+  const basePrice = Number(basePriceOverride || spec.defaultPrice);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const currentM5Sec = Math.floor(nowSec / 300) * 300;
+  const bars = [];
+  let price = basePrice;
+
+  for (let i = count - 1; i >= 0; i--) {
+    const time = currentM5Sec - i * 300;
+    const drift = Math.sin(i * 0.35) * spec.simDrift + (Math.cos(i * 0.17) - 0.35) * (spec.simDrift * 0.55);
+    const wickPad = spec.simDrift * 0.32;
+    const open = Number(price.toFixed(2));
+    const close = Number((open + drift).toFixed(2));
+    const high = Number((Math.max(open, close) + wickPad + (i % 3) * (wickPad * 0.4)).toFixed(2));
+    const low = Number((Math.min(open, close) - wickPad - ((i + 1) % 3) * (wickPad * 0.4)).toFixed(2));
+    bars.push({ time, open, high, low, close });
+    price = close;
+  }
+  return bars;
+}
+
+function ensureBarsCurrentTime(bars, fallbackPrice) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const lastBar = Array.isArray(bars) && bars.length > 0 ? bars[bars.length - 1] : null;
+  if (!lastBar || (!barsAreReal && Math.abs(nowSec - Number(lastBar.time || 0)) > 1800)) {
+    return createInitialBars(fallbackPrice, 80);
+  }
+  return bars;
+}
+
+const DEFAULT_RISK_CONFIG = {
+  lotMode: "fixed_lot",
+  fixedLot: 0.01,
+  riskPercent: 1.0,
+  maxLot: 0.5,
+  entriesPerSignal: 1,
+  quickCloseEnabled: true,
+  quickClosePips: 5.0,
+  quickCloseUsd: 0.5,
+  slPipsDefault: 8.0,
+  maxLossUsdPerPos: 1.5,
+  rrTarget: 1.0,
+  slBufferAtr: 0.15,
+  ddGuardEnabled: true,
+  maxDailyLossR: 3.0,
+  maxDailyLossPct: 5.0,
+  maxConsecLoss: 3,
+  maxOpenTrades: 2,
+  profitLockEnabled: true,
+  lockTriggerR: 0.44,
+  lockSecureR: 0.2,
+};
+
+function createDefaultAccountState(env = "demo", baseBalance = 100) {
+  return {
+    broker: "exness",
+    env,
+    symbol: FOCUSED_SYMBOL,
+    timeframe: LOCKED_TF,
+    isAutoExec: true,
+    isPaused: false,
+    syncBalanceFromBroker: true,
+    initialBalance: baseBalance,
+    balance: baseBalance,
+    equity: baseBalance,
+    balanceAnchor: {
+      date: null,
+      balance: baseBalance,
+      updatedAt: null,
+    },
+    currentSpreadPips: XAU_SPEC.defaultSpreadPips,
+    spreadBySymbol: {
+      [FOCUSED_SYMBOL]: XAU_SPEC.defaultSpreadPips,
+    },
+    brokerAccount: {
+      broker: "exness",
+      env,
+      symbol: FOCUSED_SYMBOL,
+      balance: baseBalance,
+      equity: baseBalance,
+      syncBalanceFromBroker: true,
+      lastSyncAt: null,
+    },
+    riskConfig: { ...DEFAULT_RISK_CONFIG },
+    openPositions: [],
+    journal: [],
+    archivedJournal: [],
+    lastAutoSignalAt: 0,
+  };
+}
+
+function createDefaultEvaluation(priceOverride = null) {
+  const p = Number(priceOverride || XAU_SPEC.defaultPrice);
+  return {
+    symbol: FOCUSED_SYMBOL,
+    timeframe: LOCKED_TF,
+    score: 65,
+    decision: "VALID",
+    setupType: "M5 SCALP + CANDLE FILTER",
+    side: "BUY",
+    price: p,
+    trend: "M5 Bullish",
+    sweep: "Candle Verified",
+    reasons: [
+      `+ Analisa detail candle & struktur M5 (${FOCUSED_SYMBOL})`,
+      `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
+      `+ Filter spread <= ${MAX_SCALP_SPREAD_PIPS}p & candle M5 solid aktif`,
+    ],
+  };
+}
+
+const DEFAULT_STATE = {
+  broker: "exness",
+  timeframe: LOCKED_TF,
+  activeEnv: "demo",
+  activeSymbol: FOCUSED_SYMBOL,
+  price: XAU_SPEC.defaultPrice,
+  prices: {
+    [FOCUSED_SYMBOL]: XAU_SPEC.defaultPrice,
+  },
+  bars: createInitialBars(XAU_SPEC.defaultPrice, 80),
+  barsBySymbol: {
+    [FOCUSED_SYMBOL]: createInitialBars(XAU_SPEC.defaultPrice, 80),
+  },
+  aiEvaluation: createDefaultEvaluation(XAU_SPEC.defaultPrice),
+  evalBySymbol: {
+    [FOCUSED_SYMBOL]: createDefaultEvaluation(XAU_SPEC.defaultPrice),
+  },
+  sessionConfig: {
+    enabled: false,
+    asia: true,
+    london: true,
+    newYork: true,
+    customStartWib: "00:00",
+    customEndWib: "23:59",
+    spreadGuardEnabled: true,
+    maxSpreadPips: MAX_SCALP_SPREAD_PIPS,
+  },
+  newsConfig: {
+    enabled: false,
+    beforeMin: 30,
+    afterMin: 30,
+    events: [],
+  },
+  accounts: {
+    demo: createDefaultAccountState("demo", 100),
+    real: createDefaultAccountState("real", 100),
+  },
+};
+
+let state = JSON.parse(JSON.stringify(DEFAULT_STATE));
+let lastMt5HeartbeatAt = { demo: 0, real: 0 };
+let lastMt5SymbolTickAt = 0;
+let lastExternalLiveAt = 0;
+let lastWsTickAt = 0;
+let liveFeedSource = "SIMULATION";
+let pendingMt5Commands = { demo: [], real: [] };
+let latestQuoteByEnv = {
+  demo: { bid: null, ask: null },
+  real: { bid: null, ask: null },
+};
+
+let lastDiskSaveAt = 0;
+let diskSaveTimer = null;
+let priceWs = null;
+let wsReconnectTimer = null;
+let isShuttingDown = false;
+
+let wss = null;
+let lastWsBroadcastAt = 0;
+let wsBroadcastTimer = null;
+
+function isMt5ActiveForEnv(envName) {
+  const targetEnv = normalizeEnv(envName);
+  const now = Date.now();
+  return now - lastMt5SymbolTickAt < 12000 || now - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
+}
+
+function queueMt5Command(env, cmdObj) {
+  const targetEnv = normalizeEnv(env);
+  if (!Array.isArray(pendingMt5Commands[targetEnv])) {
+    pendingMt5Commands[targetEnv] = [];
+  }
+  pendingMt5Commands[targetEnv].push({
+    id: `cmd_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+    createdAt: new Date().toISOString(),
+    symbol: FOCUSED_SYMBOL,
+    brokerSymbol: XAU_SPEC.brokerSymbol,
+    timeframe: LOCKED_TF,
+    ...cmdObj,
+  });
+  if (pendingMt5Commands[targetEnv].length > 80) {
+    pendingMt5Commands[targetEnv] = pendingMt5Commands[targetEnv].slice(-80);
+  }
+}
+
+function getEffectiveExitPrice(env, pos, fallbackPrice) {
+  const q = latestQuoteByEnv[normalizeEnv(env)] || {};
+  const bid = Number(q.bid);
+  const ask = Number(q.ask);
+  if (pos.side === "BUY" && Number.isFinite(bid) && bid > 10) return bid;
+  if (pos.side === "SELL" && Number.isFinite(ask) && ask > 10) return ask;
+  return Number(fallbackPrice);
+}
+
+function getAccount(env) {
+  const targetEnv = normalizeEnv(env || state.activeEnv || "demo");
+  if (!state.accounts || typeof state.accounts !== "object") {
+    state.accounts = {
+      demo: createDefaultAccountState("demo", 100),
+      real: createDefaultAccountState("real", 100),
+    };
+  }
+  if (!state.accounts[targetEnv]) {
+    state.accounts[targetEnv] = createDefaultAccountState(targetEnv, 100);
+  }
+  const acc = state.accounts[targetEnv];
+  acc.env = targetEnv;
+  acc.broker = "exness";
+  acc.symbol = FOCUSED_SYMBOL;
+  acc.timeframe = LOCKED_TF;
+  acc.riskConfig = { ...DEFAULT_RISK_CONFIG, ...(acc.riskConfig || {}) };
+  if (!acc.balanceAnchor || typeof acc.balanceAnchor !== "object") {
+    acc.balanceAnchor = {
+      date: null,
+      balance: Number(acc.balance ?? 100),
+      updatedAt: null,
+    };
+  }
+  const spreadVal = Number(
+    acc.currentSpreadPips ?? acc.spreadBySymbol?.[FOCUSED_SYMBOL] ?? XAU_SPEC.defaultSpreadPips
+  );
+  acc.currentSpreadPips = spreadVal;
+  acc.spreadBySymbol = { [FOCUSED_SYMBOL]: spreadVal };
+
+  if (!acc.brokerAccount || typeof acc.brokerAccount !== "object") {
+    acc.brokerAccount = {
+      broker: "exness",
+      env: targetEnv,
+      symbol: FOCUSED_SYMBOL,
+      balance: Number(acc.balance ?? 100),
+      equity: Number(acc.equity ?? acc.balance ?? 100),
+      syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
+      lastSyncAt: null,
+    };
+  }
+  if (!Array.isArray(acc.openPositions)) acc.openPositions = [];
+  if (!Array.isArray(acc.journal)) acc.journal = [];
+  if (!Array.isArray(acc.archivedJournal)) acc.archivedJournal = [];
+  return acc;
+}
+
+function getCombinedJournal(acc, includeArchive = true) {
+  const active = Array.isArray(acc.journal) ? acc.journal : [];
+  const archived = includeArchive && Array.isArray(acc.archivedJournal) ? acc.archivedJournal : [];
+  const byId = new Map();
+  for (const item of [...active, ...archived]) {
+    if (!item || typeof item !== "object") continue;
+    const key = String(item.id || `${item.date || ""}_${item.time || ""}_${item.side || ""}_${item.entry || ""}`);
+    if (!byId.has(key)) {
+      byId.set(key, {
+        ...item,
+        id: key,
+        pair: FOCUSED_SYMBOL,
+        timeframe: LOCKED_TF,
+      });
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const dtA = `${a.date || ""} ${a.time || ""}`;
+    const dtB = `${b.date || ""} ${b.time || ""}`;
+    return dtB.localeCompare(dtA);
+  });
+}
+
+function getAvailableJournalDates(acc) {
+  const all = getCombinedJournal(acc, true);
+  const dates = new Set();
+  for (const item of all) {
+    const d = String(item?.date || "").trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      dates.add(d);
+    }
+  }
+  return Array.from(dates).sort((a, b) => b.localeCompare(a));
+}
+
+function computeBalanceForDate(acc, targetDate) {
+  const currentBal = Number(acc.balance ?? 0);
+  if (!targetDate || targetDate === "ALL") {
+    return Number(currentBal.toFixed(2));
+  }
+  const allTrades = getCombinedJournal(acc, true).filter(
+    (t) => String(t.date || "") === targetDate && t.side !== "SKIP"
+  );
+  const dayNetUsd = allTrades.reduce((sum, t) => sum + Number(t.profitUsd || 0), 0);
+  const anchorBal =
+    acc.balanceAnchor && acc.balanceAnchor.date === targetDate && Number.isFinite(Number(acc.balanceAnchor.balance))
+      ? Number(acc.balanceAnchor.balance)
+      : currentBal;
+  return Number((anchorBal + dayNetUsd).toFixed(2));
+}
+
+function getCurrentPrice() {
+  const raw = state.price ?? state.prices?.[FOCUSED_SYMBOL] ?? XAU_SPEC.defaultPrice;
+  const p = Number(raw);
+  return Number.isFinite(p) && p > 10 ? p : XAU_SPEC.defaultPrice;
+}
+
+function getSymbolBars() {
+  const existing = state.barsBySymbol?.[FOCUSED_SYMBOL] || state.bars;
+  const current = ensureBarsCurrentTime(existing, getCurrentPrice());
+  state.bars = current;
+  state.barsBySymbol = { [FOCUSED_SYMBOL]: current };
+  return current;
+}
+
+function getSymbolEval() {
+  const existing = state.evalBySymbol?.[FOCUSED_SYMBOL] || state.aiEvaluation;
+  const evalObj = {
+    ...createDefaultEvaluation(getCurrentPrice()),
+    ...(existing && typeof existing === "object" ? existing : {}),
+    symbol: FOCUSED_SYMBOL,
+    timeframe: LOCKED_TF,
+  };
+  state.aiEvaluation = evalObj;
+  state.evalBySymbol = { [FOCUSED_SYMBOL]: evalObj };
+  return evalObj;
+}
+
+function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
+  const numBal = Number(incomingBalance);
+  if (!Number.isFinite(numBal) || numBal < 0) return;
+
+  const numEq =
+    incomingEquity !== null && incomingEquity !== undefined && Number.isFinite(Number(incomingEquity))
+      ? Number(incomingEquity)
+      : numBal;
+
+  acc.brokerAccount = {
+    ...(acc.brokerAccount || {}),
+    broker: "exness",
+    env: acc.env,
+    symbol: FOCUSED_SYMBOL,
+    balance: Number(numBal.toFixed(2)),
+    equity: Number(numEq.toFixed(2)),
+    syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
+    lastSyncAt: new Date().toISOString(),
+  };
+
+  acc.equity = Number(numEq.toFixed(2));
+
+  if (acc.syncBalanceFromBroker !== false) {
+    acc.balance = Number(numBal.toFixed(2));
+    acc.initialBalance = Number(numBal.toFixed(2));
+  }
+}
+
+function writeStateFileNow() {
+  lastDiskSaveAt = Date.now();
+  if (diskSaveTimer) {
+    clearTimeout(diskSaveTimer);
+    diskSaveTimer = null;
+  }
+  try {
+    const dir = path.dirname(STATE_FILE_PATH);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const tmpPath = `${STATE_FILE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(state), "utf8");
+    fs.renameSync(tmpPath, STATE_FILE_PATH);
+  } catch (err) {
+    writeVpsLog("ERROR", "STATE_DISK", "Gagal menyimpan state ke disk", { error: err.message });
+  }
+}
+
+function saveStateToDisk(forceImmediate = false) {
+  if (forceImmediate) {
+    writeStateFileNow();
+    return;
+  }
+  const elapsed = Date.now() - lastDiskSaveAt;
+  if (elapsed >= DISK_SAVE_THROTTLE_MS) {
+    writeStateFileNow();
+    return;
+  }
+  if (!diskSaveTimer) {
+    diskSaveTimer = setTimeout(() => {
+      writeStateFileNow();
+    }, Math.max(250, DISK_SAVE_THROTTLE_MS - elapsed));
+  }
+}
+
+function normalizeLegacyTradeItem(item, fallbackEnv = "demo", idx = 0) {
+  if (!item || typeof item !== "object") return null;
+  const rawDate = String(item.date || item.closedDate || item.createdAt || "").trim();
+  const isoMatch = rawDate.match(/(\d{4}-\d{2}-\d{2})/);
+  const dateStr = isoMatch ? isoMatch[1] : getTodayIsoWib();
+  const timeMatch = rawDate.match(/(\d{2}:\d{2})/);
+  const timeStr = String(item.time || (timeMatch ? timeMatch[1] : getNowTimeWib())).slice(0, 5);
+
+  return {
+    id: String(item.id || item.ticket || `hist_${fallbackEnv}_${Date.now()}_${idx}`),
+    env: normalizeEnv(item.env || fallbackEnv),
+    pair: FOCUSED_SYMBOL,
+    leg: item.leg || "Single",
+    timeframe: LOCKED_TF,
+    side: String(item.side || item.action || item.type || "BUY").toUpperCase(),
+    lot: Number(item.lot ?? item.volume ?? 0.01),
+    entry: Number(item.entry ?? item.openPrice ?? item.price ?? XAU_SPEC.defaultPrice),
+    closePrice: Number(item.closePrice ?? item.exitPrice ?? item.entry ?? XAU_SPEC.defaultPrice),
+    slPips: Number(item.slPips ?? 8),
+    tpPips: Number(item.tpPips ?? 8),
+    pips: Number(item.pips ?? 0),
+    score: Number(item.score ?? item.aiScore ?? 75),
+    r: Number(item.r ?? item.rr ?? 0),
+    profitUsd: Number(item.profitUsd ?? item.profit ?? item.pnl ?? 0),
+    closeReason: item.closeReason || item.status || "HISTORY",
+    date: dateStr,
+    time: timeStr,
+    archived: Boolean(item.archived),
+  };
+}
+
+function extractLegacyJournalAndPositions(parsed) {
+  const root = parsed && typeof parsed.state === "object" && parsed.state !== null ? parsed.state : parsed;
+  const legacyTradeSources = [
+    root?.journal,
+    root?.archivedJournal,
+    root?.trades,
+    root?.history,
+    root?.closedTrades,
+    parsed?.journal,
+    parsed?.archivedJournal,
+    parsed?.trades,
+    parsed?.history,
+    parsed?.data?.journal,
+  ].filter(Array.isArray);
+
+  const legacyJournal = [];
+  for (const arr of legacyTradeSources) {
+    arr.forEach((item, idx) => {
+      const norm = normalizeLegacyTradeItem(item, "demo", idx);
+      if (norm) legacyJournal.push(norm);
+    });
+  }
+
+  const legacyOpenPosSources = [
+    root?.openPositions,
+    root?.positions,
+    parsed?.openPositions,
+    parsed?.positions,
+  ].filter(Array.isArray);
+
+  const legacyOpenPositions = legacyOpenPosSources.length > 0 ? legacyOpenPosSources[0] : [];
+
+  return { legacyJournal, legacyOpenPositions, root };
+}
+
+function loadStateFromDisk() {
+  try {
+    if (fs.existsSync(STATE_FILE_PATH)) {
+      const raw = fs.readFileSync(STATE_FILE_PATH, "utf8");
+      const parsed = JSON.parse(raw);
+      const { legacyJournal, legacyOpenPositions, root } = extractLegacyJournalAndPositions(parsed);
+
+      const baseObj = root && typeof root === "object" ? root : parsed;
+      const detectedEnv = normalizeEnv(
+        baseObj.activeEnv || baseObj.brokerEnv || parsed.activeEnv || parsed.brokerEnv || "demo"
+      );
+      const savedPrice = Number(
+        baseObj.price ?? baseObj.prices?.[FOCUSED_SYMBOL] ?? parsed.price ?? XAU_SPEC.defaultPrice
+      );
+      const cleanPrice = Number.isFinite(savedPrice) && savedPrice > 10 ? savedPrice : XAU_SPEC.defaultPrice;
+      const savedBars =
+        baseObj.barsBySymbol?.[FOCUSED_SYMBOL] || baseObj.bars || DEFAULT_STATE.bars;
+
+      state = {
+        ...JSON.parse(JSON.stringify(DEFAULT_STATE)),
+        ...baseObj,
+        timeframe: LOCKED_TF,
+        activeEnv: detectedEnv,
+        activeSymbol: FOCUSED_SYMBOL,
+        price: cleanPrice,
+        prices: { [FOCUSED_SYMBOL]: cleanPrice },
+        bars: savedBars,
+        barsBySymbol: { [FOCUSED_SYMBOL]: savedBars },
+        aiEvaluation: createDefaultEvaluation(cleanPrice),
+        evalBySymbol: { [FOCUSED_SYMBOL]: createDefaultEvaluation(cleanPrice) },
+        sessionConfig: {
+          ...DEFAULT_STATE.sessionConfig,
+          ...(baseObj.sessionConfig || parsed.sessionConfig || {}),
+        },
+        newsConfig: {
+          ...DEFAULT_STATE.newsConfig,
+          ...(baseObj.newsConfig || parsed.newsConfig || {}),
+        },
+      };
+
+      getAccount("demo");
+      getAccount("real");
+
+      if (legacyJournal.length > 0) {
+        const targetAcc = getAccount(detectedEnv);
+        if (!Array.isArray(targetAcc.journal) || targetAcc.journal.length === 0) {
+          targetAcc.journal = legacyJournal.filter((x) => !x.archived);
+        }
+        if (!Array.isArray(targetAcc.archivedJournal) || targetAcc.archivedJournal.length === 0) {
+          targetAcc.archivedJournal = legacyJournal.filter((x) => x.archived);
+        }
+        if (baseObj.balance !== undefined && !Number.isNaN(Number(baseObj.balance))) {
+          targetAcc.balance = Number(baseObj.balance);
+          targetAcc.equity = Number(baseObj.equity ?? baseObj.balance);
+        }
+        if (baseObj.initialBalance !== undefined && !Number.isNaN(Number(baseObj.initialBalance))) {
+          targetAcc.initialBalance = Number(baseObj.initialBalance);
+        }
+      }
+
+      if (legacyOpenPositions.length > 0) {
+        const targetAcc = getAccount(detectedEnv);
+        if (!Array.isArray(targetAcc.openPositions) || targetAcc.openPositions.length === 0) {
+          targetAcc.openPositions = legacyOpenPositions;
+        }
+      }
+
+      getSymbolBars();
+      getSymbolEval();
+
+      writeVpsLog("INFO", "STATE_DISK", "State XAU/USD (M5) dimuat dari disk", {
+        path: STATE_FILE_PATH,
+        symbol: FOCUSED_SYMBOL,
+        timeframe: LOCKED_TF,
+        activeEnv: state.activeEnv,
+        price: state.price,
+      });
+    } else {
+      saveStateToDisk(true);
+      writeVpsLog("INFO", "STATE_DISK", "File state baru dibuat untuk XAU/USD (M5)", { path: STATE_FILE_PATH });
+    }
+  } catch (err) {
+    writeVpsLog("ERROR", "STATE_DISK", "Gagal memuat state dari disk, memakai default", {
+      path: STATE_FILE_PATH,
+      error: err.message,
+    });
+  }
+}
+
+function isLastM5CandleWeak(bars) {
+  const spec = XAU_SPEC;
+  const safeBars = Array.isArray(bars) ? bars : [];
+  if (safeBars.length < 2) return { weak: false, reason: "" };
+
+  const lastClosed = safeBars[safeBars.length - 2];
+  const open = Number(lastClosed.open);
+  const close = Number(lastClosed.close);
+  const high = Number(lastClosed.high);
+  const low = Number(lastClosed.low);
+
+  const bodyPts = Math.abs(close - open);
+  const rangePts = Math.max(0.01, high - low);
+  const bodyPips = bodyPts * spec.pipsPerPoint;
+  const bodyRatio = bodyPts / rangePts;
+
+  if (bodyPips < MIN_SCALP_BODY_PIPS) {
+    return { weak: true, reason: `Candle M5 lemah (body ${bodyPips.toFixed(1)}p < ${MIN_SCALP_BODY_PIPS}p)` };
+  }
+  if (bodyRatio < MIN_SCALP_BODY_RATIO) {
+    return {
+      weak: true,
+      reason: `Candle M5 doji/ragu (body ratio ${(bodyRatio * 100).toFixed(0)}% < ${(MIN_SCALP_BODY_RATIO * 100).toFixed(0)}%)`,
+    };
+  }
+  return { weak: false, reason: "" };
+}
+
+function calcEma(values, period) {
+  if (!Array.isArray(values) || values.length === 0) return 0;
+  const k = 2 / (period + 1);
+  let ema = Number(values[0]);
+  for (let i = 1; i < values.length; i++) {
+    ema = Number(values[i]) * k + ema * (1 - k);
+  }
+  return ema;
+}
+
+function evaluateM5ScalpSetup(bars, currentPrice) {
+  const spec = XAU_SPEC;
+  const safeBars = Array.isArray(bars) ? bars : [];
+  const price = Number(currentPrice);
+  const closes = safeBars.map((b) => Number(b.close));
+  if (closes.length > 0) {
+    closes[closes.length - 1] = price;
+  }
+
+  const recentClosedBars = safeBars.slice(-12, -1);
+  const lastClosed = safeBars[safeBars.length - 2] || safeBars[safeBars.length - 1] || {
+    open: price,
+    high: price,
+    low: price,
+    close: price,
+  };
+  const prevClosed = safeBars[safeBars.length - 3] || lastClosed;
+  const liveBar = safeBars[safeBars.length - 1] || lastClosed;
+
+  const ema9 = calcEma(closes.slice(-25), 9);
+  const ema21 = calcEma(closes.slice(-45), 21);
+
+  const swingHigh = recentClosedBars.length
+    ? Math.max(...recentClosedBars.map((b) => Number(b.high)))
+    : Number(lastClosed.high);
+  const swingLow = recentClosedBars.length
+    ? Math.min(...recentClosedBars.map((b) => Number(b.low)))
+    : Number(lastClosed.low);
+
+  const cOpen = Number(lastClosed.open);
+  const cClose = Number(lastClosed.close);
+  const cHigh = Number(lastClosed.high);
+  const cLow = Number(lastClosed.low);
+  const bodySize = Math.abs(cClose - cOpen);
+  const totalRange = Math.max(0.01, cHigh - cLow);
+  const bodyRatio = bodySize / totalRange;
+  const upperWick = Math.max(0, cHigh - Math.max(cOpen, cClose));
+  const lowerWick = Math.max(0, Math.min(cOpen, cClose) - cLow);
+  const isBullCandle = cClose > cOpen;
+  const isBearCandle = cClose < cOpen;
+
+  const liveMove = price - Number(liveBar.open);
+  const prevMove = Number(prevClosed.close) - Number(prevClosed.open);
+
+  let bullScore = 15;
+  let bearScore = 15;
+  const reasons = [];
+
+  if (isBullCandle && bodyRatio >= MIN_SCALP_BODY_RATIO && bodySize >= spec.minBodySize) {
+    bullScore += 22;
+    reasons.push(`+ [XAU/USD] Candle M5 close bullish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
+  } else if (isBearCandle && bodyRatio >= MIN_SCALP_BODY_RATIO && bodySize >= spec.minBodySize) {
+    bearScore += 22;
+    reasons.push(`+ [XAU/USD] Candle M5 close bearish solid (body ${(bodyRatio * 100).toFixed(0)}%)`);
+  } else {
+    reasons.push("- [XAU/USD] Candle M5 terakhir lemah / doji (kurang dorongan scalp)");
+  }
+
+  if (lowerWick > bodySize * 1.3 && lowerWick >= spec.minWickSize && price >= cClose - spec.emaPullbackTol) {
+    bullScore += 18;
+    reasons.push(`+ Rejection bawah kuat (${lowerWick.toFixed(2)} pts) menahan penurunan`);
+  }
+  if (upperWick > bodySize * 1.3 && upperWick >= spec.minWickSize && price <= cClose + spec.emaPullbackTol) {
+    bearScore += 18;
+    reasons.push(`+ Rejection atas kuat (${upperWick.toFixed(2)} pts) menahan kenaikan`);
+  }
+
+  if (ema9 > ema21 + spec.emaGapThreshold && price >= ema9 - spec.emaPullbackTol) {
+    bullScore += 20;
+    reasons.push(`+ Tren naik M5 rapi (EMA9 ${ema9.toFixed(2)} > EMA21 ${ema21.toFixed(2)})`);
+  } else if (ema9 < ema21 - spec.emaGapThreshold && price <= ema9 + spec.emaPullbackTol) {
+    bearScore += 20;
+    reasons.push(`+ Tren turun M5 rapi (EMA9 ${ema9.toFixed(2)} < EMA21 ${ema21.toFixed(2)})`);
+  } else {
+    reasons.push("- Harga jauh dari EMA9 atau EMA9/EMA21 saling silang");
+  }
+
+  const nearSwingLow = price <= swingLow + spec.swingNearTol;
+  const nearSwingHigh = price >= swingHigh - spec.swingNearTol;
+
+  if (nearSwingLow && liveMove <= 0) {
+    bearScore -= 25;
+    reasons.push(`- Harga dekat swing low ${swingLow.toFixed(2)} (rawan pantulan/SL SELL)`);
+  } else if (!nearSwingLow && isBearCandle && liveMove < spec.minBodySize * 0.5) {
+    bearScore += 12;
+  }
+
+  if (nearSwingHigh && liveMove >= 0) {
+    bullScore -= 25;
+    reasons.push(`- Harga dekat swing high ${swingHigh.toFixed(2)} (rawan koreksi/SL BUY)`);
+  } else if (!nearSwingHigh && isBullCandle && liveMove > -spec.minBodySize * 0.5) {
+    bullScore += 12;
+  }
+
+  if (isBearCandle && prevMove < -spec.minBodySize * 0.6 && liveMove < -spec.minBodySize * 0.3) {
+    bullScore = Math.max(10, bullScore - 20);
+    reasons.push("- Tekanan turun beruntun aktif, BUY ditahan");
+  } else if (isBullCandle && prevMove > spec.minBodySize * 0.6 && liveMove > spec.minBodySize * 0.3) {
+    bearScore = Math.max(10, bearScore - 20);
+    reasons.push("- Tekanan naik beruntun aktif, SELL ditahan");
+  }
+
+  const side = bearScore > bullScore ? "SELL" : "BUY";
+  const rawScore = Math.max(bullScore, bearScore);
+  const score = Math.min(94, Math.max(25, rawScore));
+  const decision = score >= MIN_AI_SCORE ? "VALID" : "SKIP";
+
+  return {
+    symbol: FOCUSED_SYMBOL,
+    timeframe: LOCKED_TF,
+    score,
+    decision,
+    setupType: "M5 SCALP + CANDLE FILTER",
+    side,
+    price: Number(price.toFixed(2)),
+    trend: side === "SELL" ? "M5 Bearish" : "M5 Bullish",
+    sweep: nearSwingLow ? "Near Swing Low" : nearSwingHigh ? "Near Swing High" : "Candle Verified",
+    reasons: reasons.slice(0, 4),
+  };
+}
+
+function calcFloatingMetrics(acc, pos, currentPrice) {
+  const spec = XAU_SPEC;
+  const entry = Number(pos.entry);
+  const lot = Number(pos.lot || 0.01);
+  const exitPrice = getEffectiveExitPrice(acc.env, pos, currentPrice);
+  const diffPoints = pos.side === "BUY" ? exitPrice - entry : entry - exitPrice;
+  const pips = diffPoints * spec.pipsPerPoint;
+  const floatingUsd = diffPoints * spec.usdPerPointPerLot * lot;
+  const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || spec.defaultSlPips));
+  const slPoints = slPips / spec.pipsPerPoint;
+  const slUsd = Math.max(0.01, slPoints * spec.usdPerPointPerLot * lot);
+  const floatingR = floatingUsd / slUsd;
+  return { pips, floatingUsd, floatingR, slUsd, exitPrice };
+}
+
+function getDailyStats(acc) {
+  const today = getTodayIsoWib();
+  const todayClosed = getCombinedJournal(acc, true).filter(
+    (j) => j.date === today && j.side !== "SKIP" && Number(j.r || 0) !== 0
+  );
+  const dailyR = todayClosed.reduce((accSum, t) => accSum + Number(t.r || 0), 0);
+  const dailyUsd = todayClosed.reduce((accSum, t) => accSum + Number(t.profitUsd || 0), 0);
+  const base = Number(acc.initialBalance || acc.balance || 100);
+  const dailyPct = base > 0 ? (dailyUsd / base) * 100 : 0;
+
+  let consecLosses = 0;
+  for (let i = 0; i < todayClosed.length; i++) {
+    if (Number(todayClosed[i].r || 0) < 0) consecLosses++;
+    else break;
+  }
+  return { dailyR, dailyPct, consecLosses };
+}
+
+function getSessionStatusWib() {
+  const cfg = state.sessionConfig;
+  if (!cfg.enabled) return { ok: true, label: "24H Open" };
+
+  const wibTime = getNowTimeWib();
+  const [hh, mm] = wibTime.split(":").map(Number);
+  const nowMin = hh * 60 + mm;
+
+  const inAsia = cfg.asia && nowMin >= 6 * 60 && nowMin < 14 * 60;
+  const inLondon = cfg.london && nowMin >= 14 * 60 && nowMin < 22 * 60;
+  const inNy = cfg.newYork && (nowMin >= 19 * 60 || nowMin < 3 * 60);
+
+  const [sh, sm] = String(cfg.customStartWib || "00:00").split(":").map(Number);
+  const [eh, em] = String(cfg.customEndWib || "23:59").split(":").map(Number);
+  const startMin = sh * 60 + sm;
+  const endMin = eh * 60 + em;
+  const inCustom = startMin <= endMin ? nowMin >= startMin && nowMin <= endMin : nowMin >= startMin || nowMin <= endMin;
+
+  if (inLondon && inNy) return { ok: true, label: "London/NY" };
+  if (inLondon) return { ok: true, label: "London" };
+  if (inNy) return { ok: true, label: "New York" };
+  if (inAsia) return { ok: true, label: "Asia" };
+  if (inCustom) return { ok: true, label: "Custom WIB" };
+  return { ok: false, label: `Closed (${wibTime} WIB)` };
+}
+
+function checkGuards(acc) {
+  const rCfg = acc.riskConfig;
+  const sCfg = state.sessionConfig;
+  const { dailyR, dailyPct, consecLosses } = getDailyStats(acc);
+
+  if (rCfg.ddGuardEnabled) {
+    if (dailyR <= -Math.abs(Number(rCfg.maxDailyLossR || 3.0))) {
+      return { blocked: true, reason: `Daily Loss Limit (${dailyR.toFixed(2)}R)` };
+    }
+    if (dailyPct <= -Math.abs(Number(rCfg.maxDailyLossPct || 5.0))) {
+      return { blocked: true, reason: `Daily DD (${dailyPct.toFixed(2)}%)` };
+    }
+    if (consecLosses >= Number(rCfg.maxConsecLoss || 3)) {
+      return { blocked: true, reason: `Max SL Beruntun (${consecLosses}x SL)` };
+    }
+    if (acc.openPositions.length >= Number(rCfg.maxOpenTrades || 2)) {
+      return { blocked: true, reason: `Max Posisi Aktif (${acc.openPositions.length}/${rCfg.maxOpenTrades})` };
+    }
+  }
+
+  const spreadPips = Number(acc.currentSpreadPips ?? XAU_SPEC.defaultSpreadPips);
+  const maxSpreadLimit = Math.min(
+    MAX_SCALP_SPREAD_PIPS,
+    Number(sCfg.maxSpreadPips || MAX_SCALP_SPREAD_PIPS)
+  );
+  if (sCfg.spreadGuardEnabled !== false && spreadPips > maxSpreadLimit) {
+    return { blocked: true, reason: `Spread XAU/USD terlalu lebar (${spreadPips.toFixed(1)}p > ${maxSpreadLimit.toFixed(1)}p)` };
+  }
+
+  const sess = getSessionStatusWib();
+  if (!sess.ok) {
+    return { blocked: true, reason: `Sesi Tutup (${sess.label})` };
+  }
+
+  return { blocked: false, reason: "" };
+}
+
+function computeLot(acc, slPips) {
+  const spec = XAU_SPEC;
+  const cfg = acc.riskConfig;
+  if (cfg.lotMode === "fixed_lot") {
+    return Number(Math.max(0.01, Number(cfg.fixedLot || 0.01)).toFixed(2));
+  }
+  const riskMoney = Number(acc.balance || 100) * (Number(cfg.riskPercent || 1.0) / 100);
+  const slPoints = Math.max(0.01, Number(slPips || spec.defaultSlPips) / spec.pipsPerPoint);
+  const slUsdPerLot = Math.max(0.01, slPoints * spec.usdPerPointPerLot);
+  let lot = riskMoney / slUsdPerLot;
+  lot = Math.min(lot, Number(cfg.maxLot || 0.5));
+  return Number(Math.max(0.01, lot).toFixed(2));
+}
+
+function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, reasonLabel, syncFromBroker = false) {
+  const spec = XAU_SPEC;
+  const lot = Number(pos.lot || 0.01);
+  const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || spec.defaultSlPips));
+  const slPoints = slPips / spec.pipsPerPoint;
+  const slUsd = Math.max(0.01, slPoints * spec.usdPerPointPerLot * lot);
+  const roundedUsd = Number(realizedUsd.toFixed(2));
+  const realizedR = Number((roundedUsd / slUsd).toFixed(2));
+
+  if (!syncFromBroker) {
+    acc.balance = Number((Number(acc.balance) + roundedUsd).toFixed(2));
+    acc.equity = Number((Number(acc.equity ?? acc.balance) + roundedUsd).toFixed(2));
+    if (acc.syncBalanceFromBroker !== false && acc.brokerAccount) {
+      acc.brokerAccount.balance = acc.balance;
+      acc.brokerAccount.equity = acc.equity;
+    }
+  }
+
+  const existingIdx = acc.journal.findIndex((j) => String(j.id) === String(pos.id));
+  const entryRow = {
+    id: pos.id,
+    shortTag: pos.shortTag || "",
+    env: acc.env,
+    pair: FOCUSED_SYMBOL,
+    leg: pos.leg || "",
+    timeframe: LOCKED_TF,
+    side: pos.side,
+    lot,
+    entry: Number(pos.entry),
+    closePrice: Number(closePrice.toFixed(2)),
+    slPips,
+    tpPips: Number(pos.tpPips || slPips),
+    pips: Number(pips.toFixed(1)),
+    score: Number(pos.score || getSymbolEval().score || 75),
+    r: realizedR,
+    profitUsd: roundedUsd,
+    closeReason: reasonLabel,
+    date: getTodayIsoWib(),
+    time: getNowTimeWib(),
+    archived: false,
+  };
+
+  if (existingIdx >= 0) {
+    acc.journal[existingIdx] = entryRow;
+  } else {
+    acc.journal.unshift(entryRow);
+  }
+
+  if (acc.journal.length > 500) {
+    const overflow = acc.journal.slice(500).map((item) => ({ ...item, archived: true }));
+    acc.archivedJournal = [...overflow, ...(acc.archivedJournal || [])].slice(0, 1500);
+    acc.journal = acc.journal.slice(0, 500);
+  }
+
+  writeVpsLog(
+    roundedUsd >= 0 ? "INFO" : "WARN",
+    "INSTANT_CLOSE",
+    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} ${pos.id} ditutup (${reasonLabel})`,
+    {
+      id: pos.id,
+      shortTag: pos.shortTag || "",
+      entry: pos.entry,
+      closePrice: Number(closePrice.toFixed(2)),
+      pips: Number(pips.toFixed(1)),
+      profitUsd: roundedUsd,
+      r: realizedR,
+      balance: acc.balance,
+    }
+  );
+}
+
+function executeInstantCloseAndNotifyMt5(acc, pos, reasonLabel, targetClosePrice = null) {
+  if (!pos) return false;
+  const fallbackPrice = Number.isFinite(Number(targetClosePrice)) ? Number(targetClosePrice) : getCurrentPrice();
+  const { pips, floatingUsd, exitPrice } = calcFloatingMetrics(acc, pos, fallbackPrice);
+
+  const idx = acc.openPositions.findIndex((p) => String(p.id) === String(pos.id));
+  if (idx !== -1) {
+    acc.openPositions.splice(idx, 1);
+  }
+
+  closeSinglePositionToJournal(
+    acc,
+    pos,
+    exitPrice,
+    pips,
+    floatingUsd,
+    reasonLabel || "SERVER_INSTANT_CLOSE",
+    false
+  );
+
+  queueMt5Command(acc.env, {
+    action: "CLOSE",
+    orderId: pos.id,
+    shortTag: pos.shortTag || "",
+    ticket: pos.ticket || pos.mt5Ticket || null,
+    side: pos.side,
+    symbol: FOCUSED_SYMBOL,
+    brokerSymbol: XAU_SPEC.brokerSymbol,
+    lot: Number(pos.lot || 0.01),
+    closePrice: Number(exitPrice.toFixed(2)),
+    reason: reasonLabel || "SERVER_INSTANT_CLOSE",
+  });
+
+  return true;
+}
+
+function reconcileClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}, hasBrokerBalanceInPayload = false) {
+  const openIdx = acc.openPositions.findIndex((p) => {
+    if (!p) return false;
+    if (matcher.orderId && String(p.id) === String(matcher.orderId)) return true;
+    if (matcher.shortTag && String(p.shortTag || "") === String(matcher.shortTag)) return true;
+    if (matcher.ticket && String(p.ticket || p.mt5Ticket || "") === String(matcher.ticket)) return true;
+    return false;
+  });
+
+  if (openIdx !== -1) {
+    const [pos] = acc.openPositions.splice(openIdx, 1);
+    const currentPrice = getCurrentPrice();
+    const actualClosePrice =
+      confirmPayload.closePrice !== undefined && !Number.isNaN(Number(confirmPayload.closePrice))
+        ? Number(confirmPayload.closePrice)
+        : getEffectiveExitPrice(acc.env, pos, currentPrice);
+    const calc = calcFloatingMetrics(acc, pos, actualClosePrice);
+    const actualPips =
+      confirmPayload.pips !== undefined && !Number.isNaN(Number(confirmPayload.pips))
+        ? Number(confirmPayload.pips)
+        : calc.pips;
+    const actualProfitUsd =
+      confirmPayload.profitUsd !== undefined && !Number.isNaN(Number(confirmPayload.profitUsd))
+        ? Number(confirmPayload.profitUsd)
+        : confirmPayload.profit !== undefined && !Number.isNaN(Number(confirmPayload.profit))
+          ? Number(confirmPayload.profit)
+          : calc.floatingUsd;
+
+    closeSinglePositionToJournal(
+      acc,
+      pos,
+      actualClosePrice,
+      actualPips,
+      actualProfitUsd,
+      String(confirmPayload.closeReason || "MT5_CLOSE"),
+      hasBrokerBalanceInPayload && acc.syncBalanceFromBroker !== false
+    );
+    return true;
+  }
+
+  const journalIdx = acc.journal.findIndex((j) => {
+    if (!j) return false;
+    if (matcher.orderId && String(j.id) === String(matcher.orderId)) return true;
+    if (matcher.shortTag && String(j.shortTag || "") === String(matcher.shortTag)) return true;
+    return false;
+  });
+
+  if (journalIdx !== -1) {
+    const row = acc.journal[journalIdx];
+    const spec = XAU_SPEC;
+    const lot = Number(row.lot || 0.01);
+    const slPips = Math.max(0.5, Number(row.slPips || spec.defaultSlPips));
+    const slUsd = Math.max(0.01, (slPips / spec.pipsPerPoint) * spec.usdPerPointPerLot * lot);
+
+    if (confirmPayload.closePrice !== undefined && !Number.isNaN(Number(confirmPayload.closePrice))) {
+      row.closePrice = Number(Number(confirmPayload.closePrice).toFixed(2));
+    }
+    if (confirmPayload.pips !== undefined && !Number.isNaN(Number(confirmPayload.pips))) {
+      row.pips = Number(Number(confirmPayload.pips).toFixed(1));
+    }
+    const incomingUsd =
+      confirmPayload.profitUsd !== undefined && !Number.isNaN(Number(confirmPayload.profitUsd))
+        ? Number(confirmPayload.profitUsd)
+        : confirmPayload.profit !== undefined && !Number.isNaN(Number(confirmPayload.profit))
+          ? Number(confirmPayload.profit)
+          : null;
+
+    if (incomingUsd !== null) {
+      const prevUsd = Number(row.profitUsd || 0);
+      const nextUsd = Number(incomingUsd.toFixed(2));
+      row.profitUsd = nextUsd;
+      row.r = Number((nextUsd / slUsd).toFixed(2));
+      if (!hasBrokerBalanceInPayload) {
+        acc.balance = Number((Number(acc.balance) - prevUsd + nextUsd).toFixed(2));
+        acc.equity = Number((Number(acc.equity ?? acc.balance) - prevUsd + nextUsd).toFixed(2));
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function processMt5CloseConfirmations(acc, body = {}) {
+  let closedAny = false;
+  const list = [];
+  const hasBrokerBalance = body.balance !== undefined && !Number.isNaN(Number(body.balance));
+
+  if (Array.isArray(body.closedPositions)) list.push(...body.closedPositions);
+  if (Array.isArray(body.closedOrders)) list.push(...body.closedOrders);
+  if (Array.isArray(body.closedTickets)) {
+    body.closedTickets.forEach((t) => list.push({ ticket: t }));
+  }
+  if (body.closedOrderId || body.closedTicket || body.shortTag) {
+    list.push({
+      orderId: body.closedOrderId,
+      shortTag: body.shortTag,
+      ticket: body.closedTicket,
+      closePrice: body.closePrice,
+      profitUsd: body.profitUsd ?? body.profit,
+      pips: body.pips,
+      closeReason: body.closeReason,
+    });
+  }
+
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const updated = reconcileClosedPositionFromMt5(
+      acc,
+      { orderId: item.orderId || item.id, shortTag: item.shortTag, ticket: item.ticket || item.mt5Ticket },
+      item,
+      hasBrokerBalance
+    );
+    if (updated) closedAny = true;
+  }
+
+  return closedAny;
+}
+
+function monitorAccountPositions(acc) {
+  const spec = XAU_SPEC;
+  const currentPrice = getCurrentPrice();
+  const cfg = acc.riskConfig || {};
+  const quickCloseEnabled = cfg.quickCloseEnabled !== false;
+  const targetUsdPerSinglePos = Number(cfg.quickCloseUsd ?? 0.5);
+  const minQuickPips = Number(cfg.quickClosePips ?? 5.0);
+  const maxLossUsdPerPos = Number(cfg.maxLossUsdPerPos ?? 0);
+  const lockEnabled = Boolean(cfg.profitLockEnabled);
+  const lockTriggerR = Number(cfg.lockTriggerR ?? 0.44);
+  const lockSecureR = Number(cfg.lockSecureR ?? 0.2);
+
+  let changed = false;
+  const snapshot = [...acc.openPositions];
+
+  for (const pos of snapshot) {
+    const { pips, floatingUsd, floatingR, exitPrice } = calcFloatingMetrics(acc, pos, currentPrice);
+    const entry = Number(pos.entry);
+    const slPips = Math.max(0.5, Number(pos.slPips || cfg.slPipsDefault || spec.defaultSlPips));
+    const slPoints = slPips / spec.pipsPerPoint;
+    const baseSlPrice = pos.side === "BUY" ? entry - slPoints : entry + slPoints;
+    const activeSlPrice = Number.isFinite(Number(pos.slCurrent)) ? Number(pos.slCurrent) : baseSlPrice;
+    const tpPrice = Number(
+      pos.tp ||
+        (pos.side === "BUY"
+          ? entry + Number(pos.tpPips || slPips * Number(cfg.rrTarget || 1.0)) / spec.pipsPerPoint
+          : entry - Number(pos.tpPips || slPips * Number(cfg.rrTarget || 1.0)) / spec.pipsPerPoint)
+    );
+
+    if (maxLossUsdPerPos > 0 && floatingUsd <= -Math.abs(maxLossUsdPerPos)) {
+      executeInstantCloseAndNotifyMt5(acc, pos, "MAX_LOSS_PER_POS", exitPrice);
+      changed = true;
+      continue;
+    }
+
+    const hitSl = pos.side === "BUY" ? exitPrice <= activeSlPrice : exitPrice >= activeSlPrice;
+    if (hitSl) {
+      const reasonSl = pos.lockStatus && String(pos.lockStatus).startsWith("LOCKED")
+        ? `PROFIT_LOCK_HIT (${pos.lockStatus})`
+        : "STOP_LOSS";
+      executeInstantCloseAndNotifyMt5(acc, pos, reasonSl, activeSlPrice);
+      changed = true;
+      continue;
+    }
+
+    const hitSinglePosTp =
+      quickCloseEnabled &&
+      targetUsdPerSinglePos > 0 &&
+      floatingUsd >= targetUsdPerSinglePos &&
+      pips >= minQuickPips;
+
+    if (hitSinglePosTp) {
+      executeInstantCloseAndNotifyMt5(acc, pos, "TP_PER_POS", exitPrice);
+      changed = true;
+      continue;
+    }
+
+    const hitFullTp = pos.side === "BUY" ? exitPrice >= tpPrice : exitPrice <= tpPrice;
+    if (hitFullTp) {
+      executeInstantCloseAndNotifyMt5(acc, pos, "TP_TARGET", tpPrice);
+      changed = true;
+      continue;
+    }
+
+    if (lockEnabled && lockTriggerR > lockSecureR && floatingR >= lockTriggerR) {
+      const lockOffsetPoints = (lockSecureR * slPips) / spec.pipsPerPoint;
+      const newSl = pos.side === "BUY" ? entry + lockOffsetPoints : entry - lockOffsetPoints;
+      if (pos.side === "BUY" && newSl > activeSlPrice) {
+        pos.slCurrent = Number(newSl.toFixed(2));
+        pos.lockStatus = `LOCKED +${lockSecureR}R`;
+        changed = true;
+      } else if (pos.side === "SELL" && newSl < activeSlPrice) {
+        pos.slCurrent = Number(newSl.toFixed(2));
+        pos.lockStatus = `LOCKED +${lockSecureR}R`;
+        changed = true;
+      }
+    } else if (!pos.lockStatus) {
+      pos.lockStatus = "ACTIVE";
+    }
+
+    pos.slCurrent = Number(activeSlPrice.toFixed(2));
+    pos.status = "OPEN";
+    pos.pair = FOCUSED_SYMBOL;
+    pos.timeframe = LOCKED_TF;
+    pos.floatingUsd = Number(floatingUsd.toFixed(2));
+    pos.floatingR = Number(floatingR.toFixed(2));
+  }
+
+  return changed;
+}
+
+function monitorAllAccountsPositions() {
+  const dChanged = monitorAccountPositions(getAccount("demo"));
+  const rChanged = monitorAccountPositions(getAccount("real"));
+  if (dChanged || rChanged) {
+    saveStateToDisk(true);
+    broadcastStateToClients(state.activeEnv, true);
+  }
+}
+
+async function dispatchToExecutor(acc, pos) {
+  if (EXECUTION_MODE !== "metaapi") return null;
+
+  const prevAccountId = process.env.METAAPI_ACCOUNT_ID;
+  const prevLotSize = process.env.LOT_SIZE;
+  const prevSymbol = process.env.BROKER_SYMBOL;
+
+  const envSpecificAccountId =
+    acc.env === "real"
+      ? process.env.METAAPI_ACCOUNT_ID_REAL || process.env.METAAPI_ACCOUNT_ID
+      : process.env.METAAPI_ACCOUNT_ID_DEMO || process.env.METAAPI_ACCOUNT_ID;
+
+  if (envSpecificAccountId) process.env.METAAPI_ACCOUNT_ID = envSpecificAccountId;
+  process.env.LOT_SIZE = String(pos.lot);
+  process.env.BROKER_SYMBOL = XAU_SPEC.brokerSymbol;
+
+  try {
+    const exec = makeExecutor("metaapi");
+    return await exec.open({
+      id: pos.id,
+      env: acc.env,
+      lot: pos.lot,
+      pair: FOCUSED_SYMBOL,
+      side: pos.side,
+      entry: pos.entry,
+      sl: 0,
+      tp1: 0,
+    });
+  } finally {
+    if (prevAccountId !== undefined) process.env.METAAPI_ACCOUNT_ID = prevAccountId;
+    else delete process.env.METAAPI_ACCOUNT_ID;
+    if (prevLotSize !== undefined) process.env.LOT_SIZE = prevLotSize;
+    else delete process.env.LOT_SIZE;
+    if (prevSymbol !== undefined) process.env.BROKER_SYMBOL = prevSymbol;
+    else delete process.env.BROKER_SYMBOL;
+  }
+}
+
+async function openSignalPositions(env, side, scoreOverride = null, customEntries = null, sourceMode = "AUTO") {
+  const acc = getAccount(env);
+  const spec = XAU_SPEC;
+  const evalObj = getSymbolEval();
+  const entryPrice = getCurrentPrice();
+  const score = Number(scoreOverride ?? evalObj.score ?? 75);
+
+  if (sourceMode === "AUTO_M5" && score < MIN_AI_SCORE) {
+    return { ok: false, blocked: true, reason: `Skor AI di bawah minimum (${score} < ${MIN_AI_SCORE})` };
+  }
+
+  if (side === "SKIP") {
+    acc.journal.unshift({
+      id: `skip_${Date.now()}`,
+      env: acc.env,
+      pair: FOCUSED_SYMBOL,
+      timeframe: LOCKED_TF,
+      side: "SKIP",
+      lot: 0,
+      entry: entryPrice,
+      slPips: 0,
+      tpPips: 0,
+      pips: 0,
+      score,
+      r: 0,
+      profitUsd: 0,
+      date: getTodayIsoWib(),
+      time: getNowTimeWib(),
+      archived: false,
+    });
+    saveStateToDisk(true);
+    return { ok: true, opened: 0 };
+  }
+
+  const candleCheck = isLastM5CandleWeak(getSymbolBars());
+  if (candleCheck.weak) {
+    writeVpsLog(
+      "WARN",
+      "CANDLE_FILTER",
+      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Entry ${side} ditahan: ${candleCheck.reason}`,
+      { mode: sourceMode }
+    );
+    return { ok: false, blocked: true, reason: candleCheck.reason };
+  }
+
+  const guard = checkGuards(acc);
+  if (guard.blocked) {
+    writeVpsLog("WARN", "GUARD_BLOCK", `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Entry ${side} ditahan: ${guard.reason}`, { mode: sourceMode });
+    return { ok: false, blocked: true, reason: guard.reason };
+  }
+
+  const cfg = acc.riskConfig;
+  const maxOpen = Number(cfg.maxOpenTrades || 2);
+  const availableSlots = Math.max(0, maxOpen - acc.openPositions.length);
+  if (availableSlots <= 0) {
+    return { ok: false, blocked: true, reason: `Max Posisi Aktif (${maxOpen})` };
+  }
+
+  const entriesCount = Math.min(
+    availableSlots,
+    Math.max(1, Number(customEntries ?? cfg.entriesPerSignal ?? 1))
+  );
+  const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? spec.defaultSlPips));
+  const tpPips = Number((slPips * Number(cfg.rrTarget || 1.0)).toFixed(1));
+  const lot = computeLot(acc, slPips);
+
+  const slDelta = slPips / spec.pipsPerPoint;
+  const tpDelta = tpPips / spec.pipsPerPoint;
+  const slPrice = side === "BUY" ? entryPrice - slDelta : entryPrice + slDelta;
+  const tpPrice = side === "BUY" ? entryPrice + tpDelta : entryPrice - tpDelta;
+
+  const created = [];
+  for (let i = 1; i <= entriesCount; i++) {
+    const shortTag = `${Date.now().toString(36).slice(-5)}${i}${Math.floor(Math.random() * 36).toString(36)}`;
+    const pos = {
+      id: `pos_${acc.env}_${shortTag}`,
+      shortTag,
+      env: acc.env,
+      pair: FOCUSED_SYMBOL,
+      leg: entriesCount > 1 ? `Leg ${i}/${entriesCount}` : "Single",
+      timeframe: LOCKED_TF,
+      side,
+      lot,
+      entry: Number(entryPrice.toFixed(2)),
+      slCurrent: Number(slPrice.toFixed(2)),
+      tp: Number(tpPrice.toFixed(2)),
+      slPips,
+      tpPips,
+      score,
+      floatingUsd: 0,
+      floatingR: 0,
+      status: "OPEN",
+      lockStatus: "ACTIVE",
+      openedAt: new Date().toISOString(),
+    };
+
+    if (EXECUTION_MODE === "metaapi" && sourceMode !== "AUTO_M5_SIM") {
+      try {
+        const execInfo = await dispatchToExecutor(acc, pos);
+        if (execInfo?.note) pos.brokerNote = execInfo.note;
+      } catch (err) {
+        writeVpsLog("ERROR", "EXECUTOR", `Gagal kirim order ke MetaApi (${acc.env} XAU/USD): ${err.message}`);
+      }
+    }
+
+    acc.openPositions.push(pos);
+    created.push(pos);
+
+    queueMt5Command(acc.env, {
+      action: "OPEN",
+      side: pos.side,
+      symbol: FOCUSED_SYMBOL,
+      brokerSymbol: spec.brokerSymbol,
+      lot: pos.lot,
+      slPips: pos.slPips,
+      tpPips: pos.tpPips,
+      orderId: pos.id,
+      shortTag: pos.shortTag,
+    });
+  }
+
+  state.aiEvaluation = {
+    ...evalObj,
+    symbol: FOCUSED_SYMBOL,
+    timeframe: LOCKED_TF,
+    side,
+    price: entryPrice,
+    score,
+    decision: score >= MIN_AI_SCORE ? "VALID" : "CAUTION",
+  };
+  state.evalBySymbol = { [FOCUSED_SYMBOL]: state.aiEvaluation };
+
+  saveStateToDisk(true);
+  broadcastStateToClients(acc.env, true);
+  writeVpsLog("INFO", "OPEN_POS", `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Membuka ${created.length} posisi ${side} (${sourceMode})`, {
+    entry: Number(entryPrice.toFixed(2)),
+    lot,
+    slPips,
+    tpPips,
+    score,
+    feed: liveFeedSource,
+  });
+  return { ok: true, opened: created.length, positions: created };
+}
+
+function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE") {
+  const numericPrice = Number(newPrice);
+  if (!Number.isFinite(numericPrice) || numericPrice <= 10) return;
+
+  const bars = getSymbolBars();
+  const prevPrice = getCurrentPrice();
+  const cleanPrice = Number(numericPrice.toFixed(2));
+  state.price = cleanPrice;
+  state.prices = { [FOCUSED_SYMBOL]: cleanPrice };
+  liveFeedSource = sourceName;
+
+  if (sourceName !== "SIMULATION" && sourceName !== "MICRO_TICK") {
+    lastExternalLiveAt = Date.now();
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const currentM5Sec = Math.floor(nowSec / 300) * 300;
+  const lastBar = bars[bars.length - 1];
+
+  if (!lastBar || lastBar.time < currentM5Sec) {
+    bars.push({
+      time: currentM5Sec,
+      open: prevPrice,
+      high: Number(Math.max(prevPrice, cleanPrice).toFixed(2)),
+      low: Number(Math.min(prevPrice, cleanPrice).toFixed(2)),
+      close: cleanPrice,
+    });
+    if (bars.length > 200) bars.shift();
+  } else {
+    lastBar.close = cleanPrice;
+    lastBar.high = Number(Math.max(lastBar.high, cleanPrice).toFixed(2));
+    lastBar.low = Number(Math.min(lastBar.low, cleanPrice).toFixed(2));
+  }
+
+  const evalM5 = evaluateM5ScalpSetup(bars, cleanPrice);
+  state.aiEvaluation = evalM5;
+  state.evalBySymbol = { [FOCUSED_SYMBOL]: evalM5 };
+
+  for (const envName of ["demo", "real"]) {
+    const acc = getAccount(envName);
+    if (
+      acc.isAutoExec &&
+      !acc.isPaused &&
+      acc.openPositions.length === 0 &&
+      Date.now() - Number(acc.lastAutoSignalAt || 0) >= 45000
+    ) {
+      const guard = checkGuards(acc);
+      const candleCheck = isLastM5CandleWeak(bars);
+      if (!guard.blocked && !candleCheck.weak && evalM5.decision === "VALID" && evalM5.score >= MIN_AI_SCORE) {
+        acc.lastAutoSignalAt = Date.now();
+        openSignalPositions(envName, evalM5.side, evalM5.score, null, "AUTO_M5");
+      }
+    }
+  }
+
+  monitorAllAccountsPositions();
+  saveStateToDisk(false);
+  broadcastStateToClients(state.activeEnv, false);
+}
+
+function connectRealtimePriceWebSocket() {
+  if (!LIVE_PRICE_API_KEY || isShuttingDown) return;
+  if (typeof globalThis.WebSocket !== "function") {
+    writeVpsLog("WARN", "PRICE_WS", "Native WebSocket tidak tersedia di runtime ini, mengandalkan MT5 feed");
+    return;
+  }
+
+  if (priceWs) {
+    try { priceWs.close(); } catch {}
+    priceWs = null;
+  }
+
+  const wsUrl = `wss://ws.finnhub.io?token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
+  const fhXau = XAU_SPEC.finnhubSymbol;
+
+  writeVpsLog("INFO", "PRICE_WS", `Menghubungkan ke Finnhub Real-Time WebSocket (${fhXau})...`);
+
+  const ws = new globalThis.WebSocket(wsUrl);
+  priceWs = ws;
+
+  ws.addEventListener("open", () => {
+    writeVpsLog("INFO", "PRICE_WS", `WebSocket terhubung, subscribe ${fhXau}...`);
+    try {
+      ws.send(JSON.stringify({ type: "subscribe", symbol: fhXau }));
+    } catch {}
+  });
+
+  ws.addEventListener("message", (event) => {
+    const activeAcc = getAccount(state.activeEnv);
+    if (activeAcc.isPaused) return;
+
+    try {
+      const rawText = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
+      const msg = JSON.parse(rawText);
+
+      if (msg.type === "trade" && Array.isArray(msg.data) && msg.data.length > 0) {
+        let latest = null;
+        for (const tick of msg.data) {
+          if (tick && tick.p !== undefined && !Number.isNaN(Number(tick.p))) {
+            const tickTime = Number(tick.t || 0);
+            if (!latest || tickTime >= latest.t) {
+              latest = { price: Number(tick.p), t: tickTime };
+            }
+          }
+        }
+        if (latest && !isMt5ActiveForEnv(state.activeEnv)) {
+          lastWsTickAt = Date.now();
+          applyIncomingPrice(latest.price, "FINNHUB_WS");
+        }
+      }
+    } catch (err) {
+      writeVpsLog("ERROR", "PRICE_WS", "Gagal parse pesan WebSocket harga", { error: err.message });
+    }
+  });
+
+  ws.addEventListener("close", (event) => {
+    if (!isShuttingDown) {
+      writeVpsLog("WARN", "PRICE_WS", `WebSocket tertutup (${event?.code || 0}), reconnect dalam 2 detik`);
+      wsReconnectTimer = setTimeout(connectRealtimePriceWebSocket, 2000);
+    }
+  });
+
+  ws.addEventListener("error", () => {
+    writeVpsLog("WARN", "PRICE_WS", "Koneksi WebSocket menemui kendala");
+  });
+}
+
+async function fetchRealtimeRestBackup() {
+  if (!LIVE_PRICE_API_KEY) return;
+  const activeAcc = getAccount(state.activeEnv);
+  if (activeAcc.isPaused) return;
+  if (isMt5ActiveForEnv(activeAcc.env)) return;
+  if (Date.now() - lastWsTickAt < 1500) return;
+
+  try {
+    const endpoint = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(XAU_SPEC.finnhubSymbol)}&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
+    const res = await fetch(endpoint);
+    if (!res.ok) return;
+    const data = await res.json();
+    const rawPrice = data?.c;
+
+    if (rawPrice !== undefined && Number(rawPrice) > 0 && !Number.isNaN(Number(rawPrice))) {
+      applyIncomingPrice(Number(rawPrice), "FINNHUB_REST");
+    }
+  } catch (err) {
+    writeVpsLog("ERROR", "PRICE_REST", "Gagal mengambil harga REST XAU/USD", { error: err.message });
+  }
+}
+
+function advanceMarketTick() {
+  const activeAcc = getAccount(state.activeEnv);
+  if (activeAcc.isPaused) return;
+
+  const spec = XAU_SPEC;
+  const mt5Recent = isMt5ActiveForEnv(activeAcc.env);
+  const freshExternalTick = Date.now() - lastExternalLiveAt < 4000;
+
+  if (!mt5Recent && !freshExternalTick) {
+    const prevPrice = getCurrentPrice();
+    const microStep = Math.sin(Date.now() / 1600) * (spec.simStep * 0.6) + (Math.random() - 0.5) * spec.simStep;
+    const nextPrice = Number(Math.max(10, prevPrice + microStep).toFixed(2));
+    applyIncomingPrice(nextPrice, LIVE_PRICE_API_KEY ? "MICRO_TICK" : "SIMULATION");
+  }
+  monitorAllAccountsPositions();
+}
+
+function resolveRequestEnv(req, parsedUrl, body = null) {
+  const candidate =
+    body?.env ||
+    body?.accountEnv ||
+    parsedUrl.searchParams.get("env") ||
+    req.headers["x-account-env"] ||
+    state.activeEnv ||
+    "demo";
+  return normalizeEnv(candidate);
+}
+
+function buildStateResponsePayload(env, tf = "5", options = {}) {
+  const targetEnv = normalizeEnv(env);
+  const spec = XAU_SPEC;
+  const acc = getAccount(targetEnv);
+  const sess = getSessionStatusWib();
+  const currentPrice = getCurrentPrice();
+  const bars = getSymbolBars();
+  const aiEvaluation = getSymbolEval();
+  const currentSpreadPips = Number(acc.currentSpreadPips ?? spec.defaultSpreadPips);
+
+  const filterDate = String(options.date || "ALL").trim();
+  const includeArchive = options.includeArchive !== false;
+
+  const availableDates = getAvailableJournalDates(acc);
+  const combinedJournal = getCombinedJournal(acc, includeArchive);
+  const filteredJournal =
+    filterDate && filterDate !== "ALL"
+      ? combinedJournal.filter((row) => String(row.date || "") === filterDate)
+      : combinedJournal;
+
+  const displayedBalance = computeBalanceForDate(acc, filterDate);
+
+  const mt5Connected = isMt5ActiveForEnv(targetEnv);
+  const isLiveFeedActive =
+    mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 10000);
+
+  const flatState = {
+    broker: "exness",
+    timeframe: LOCKED_TF,
+    brokerEnv: targetEnv,
+    activeEnv: state.activeEnv,
+    symbol: FOCUSED_SYMBOL,
+    activeSymbol: FOCUSED_SYMBOL,
+    availableSymbols: [FOCUSED_SYMBOL],
+    symbolSpec: spec,
+    price: currentPrice,
+    prices: { [FOCUSED_SYMBOL]: currentPrice },
+    executionMode: EXECUTION_MODE,
+    isAutoExec: acc.isAutoExec,
+    isPaused: acc.isPaused,
+    syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
+    initialBalance: acc.initialBalance,
+    balance: displayedBalance,
+    actualBalance: acc.balance,
+    equity: acc.equity ?? displayedBalance,
+    selectedDate: filterDate || "ALL",
+    availableDates,
+    archivedCount: Array.isArray(acc.archivedJournal) ? acc.archivedJournal.length : 0,
+    totalHistoryCount: getCombinedJournal(acc, true).length,
+    currentSpreadPips,
+    brokerAccount: acc.brokerAccount,
+    riskConfig: acc.riskConfig,
+    sessionConfig: state.sessionConfig,
+    newsConfig: state.newsConfig,
+    aiEvaluation,
+    openPositions: acc.openPositions,
+    journal: filteredJournal.slice(0, 200),
+    livePrice: currentPrice,
+  };
+
+  return {
+    ok: true,
+    type: "state",
+    tf: String(tf || "5"),
+    timeframe: LOCKED_TF,
+    broker: "exness",
+    env: targetEnv,
+    symbol: FOCUSED_SYMBOL,
+    availableSymbols: [FOCUSED_SYMBOL],
+    symbolSpec: spec,
+    mt5Connected,
+    liveFeedActive: isLiveFeedActive,
+    liveFeedSource,
+    livePrice: currentPrice,
+    marketCondition: {
+      bias: aiEvaluation?.side === "SELL" ? "M5 Bearish / Sell" : "M5 Bullish / Buy",
+      session: sess.label,
+      newsStatus: state.newsConfig?.enabled ? "GUARD ON" : "NONE",
+    },
+    bars,
+    state: flatState,
+    ts: Date.now(),
+  };
+}
+
+function sendWsPayloadToClient(ws, env, options = {}) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    const clientEnv = normalizeEnv(env || ws.clientEnv || state.activeEnv || "demo");
+    const clientDate = options.date || ws.clientDate || "ALL";
+    const payload = buildStateResponsePayload(clientEnv, "5", {
+      date: clientDate,
+      includeArchive: true,
+    });
+    ws.send(JSON.stringify(payload));
+  } catch (err) {
+    writeVpsLog("ERROR", "WS_SEND", "Gagal mengirim payload ke klien WebSocket", { error: err.message });
+  }
+}
+
+function flushWsBroadcast(envOverride = null) {
+  lastWsBroadcastAt = Date.now();
+  if (wsBroadcastTimer) {
+    clearTimeout(wsBroadcastTimer);
+    wsBroadcastTimer = null;
+  }
+  if (!wss || !wss.clients || wss.clients.size === 0) return;
+
+  wss.clients.forEach((client) => {
+    if (client.readyState === WebSocket.OPEN) {
+      const targetEnv = envOverride || client.clientEnv || state.activeEnv || "demo";
+      sendWsPayloadToClient(client, targetEnv, { date: client.clientDate || "ALL" });
+    }
+  });
+}
+
+function broadcastStateToClients(envOverride = null, immediate = false) {
+  if (!wss || !wss.clients || wss.clients.size === 0) return;
+  if (immediate) {
+    flushWsBroadcast(envOverride);
+    return;
+  }
+  const elapsed = Date.now() - lastWsBroadcastAt;
+  if (elapsed >= WS_BROADCAST_MIN_INTERVAL_MS) {
+    flushWsBroadcast(envOverride);
+    return;
+  }
+  if (!wsBroadcastTimer) {
+    wsBroadcastTimer = setTimeout(() => {
+      flushWsBroadcast(envOverride);
+    }, Math.max(15, WS_BROADCAST_MIN_INTERVAL_MS - elapsed));
+  }
+}
+
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env, X-Symbol, X-Bridge-Token",
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk.toString("utf8");
+      if (body.length > 5 * 1024 * 1024) {
+        reject(new Error("Payload terlalu besar"));
+      }
+    });
+    req.on("end", () => {
+      if (!body.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(body));
+      } catch {
+        reject(new Error("JSON tidak valid"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function serveStaticFile(res, filePath, contentType) {
+  fs.readFile(filePath, (err, data) => {
+    if (err) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not Found");
       return;
-   }
-
-   if(ObjectFind(chartId, OBJ_SWING_HIGH) < 0)
-   {
-      ObjectCreate(chartId, OBJ_SWING_HIGH, OBJ_HLINE, 0, 0, swingHigh);
-      ObjectSetInteger(chartId, OBJ_SWING_HIGH, OBJPROP_COLOR, clrOrangeRed);
-      ObjectSetInteger(chartId, OBJ_SWING_HIGH, OBJPROP_STYLE, STYLE_DASH);
-      ObjectSetInteger(chartId, OBJ_SWING_HIGH, OBJPROP_WIDTH, 1);
-   }
-   else
-   {
-      ObjectSetDouble(chartId, OBJ_SWING_HIGH, OBJPROP_PRICE, swingHigh);
-   }
-
-   if(ObjectFind(chartId, OBJ_SWING_LOW) < 0)
-   {
-      ObjectCreate(chartId, OBJ_SWING_LOW, OBJ_HLINE, 0, 0, swingLow);
-      ObjectSetInteger(chartId, OBJ_SWING_LOW, OBJPROP_COLOR, clrDodgerBlue);
-      ObjectSetInteger(chartId, OBJ_SWING_LOW, OBJPROP_STYLE, STYLE_DASH);
-      ObjectSetInteger(chartId, OBJ_SWING_LOW, OBJPROP_WIDTH, 1);
-   }
-   else
-   {
-      ObjectSetDouble(chartId, OBJ_SWING_LOW, OBJPROP_PRICE, swingLow);
-   }
+    }
+    res.writeHead(200, { "Content-Type": contentType });
+    res.end(data);
+  });
 }
 
-void UpdateTopLeftComment(string syncStatus, double bid, double ask, double spreadPips, double balance, double equity)
-{
-   double emaFast  = GetHandleValue(g_emaFastHandle, 1);
-   double emaMid   = GetHandleValue(g_emaMidHandle, 1);
-   double emaTrend = GetHandleValue(g_emaTrendHandle, 1);
+const server = http.createServer(async (req, res) => {
+  const parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  const pathname = parsedUrl.pathname;
 
-   double swingHigh = 0.0, swingLow = 0.0;
-   CalcM5SwingLevels(swingHigh, swingLow);
-   UpdateSwingLines(swingHigh, swingLow);
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env, X-Symbol, X-Bridge-Token",
+    });
+    res.end();
+    return;
+  }
 
-   string biasStr = "NETRAL";
-   if(emaFast > emaMid && emaMid > emaTrend) biasStr = "BULLISH STACK (EMA9>21>50)";
-   else if(emaFast < emaMid && emaMid < emaTrend) biasStr = "BEARISH STACK (EMA9<21<50)";
-   else if(emaFast > emaMid) biasStr = "BULLISH TACTICAL (EMA9>21)";
-   else if(emaFast < emaMid) biasStr = "BEARISH TACTICAL (EMA9<21)";
+  if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+    return serveStaticFile(res, path.join(__dirname, "index.html"), "text/html; charset=utf-8");
+  }
+  if (req.method === "GET" && pathname === "/style.css") {
+    return serveStaticFile(res, path.join(__dirname, "style.css"), "text/css; charset=utf-8");
+  }
+  if (req.method === "GET" && pathname === "/app.js") {
+    return serveStaticFile(res, path.join(__dirname, "app.js"), "application/javascript; charset=utf-8");
+  }
 
-   string lockStr  = InpProfitLockEnabled ? StringFormat("ON (%.1fp->+%.1fp)", InpLockTriggerPips, InpLockSecurePips) : "OFF";
-   string trailStr = InpTrailingStopEnabled ? StringFormat("ON (%.1fp/step %.1fp)", InpTrailingStartPips, InpTrailingStepPips) : "OFF";
-   string fltStr   = InpEnableScalpFilters ? StringFormat("ON (sp<=%.1fp, body>=%.1fp)", InpMaxSpreadPips, InpMinCandleBodyPips) : "OFF";
+  try {
+    if (req.method === "POST" && pathname === "/api/login") {
+      const body = await readJsonBody(req);
+      const email = String(body.email || "").trim().toLowerCase();
+      const password = String(body.password || "");
+      if (email === TERMINAL_EMAIL && password === TERMINAL_PASSWORD) {
+        writeVpsLog("INFO", "AUTH", `Login berhasil: ${email}`);
+        return sendJson(res, 200, { ok: true, user: email, symbol: FOCUSED_SYMBOL, timeframe: LOCKED_TF });
+      }
+      writeVpsLog("WARN", "AUTH", `Percobaan login gagal: ${email || "(kosong)"}`);
+      return sendJson(res, 401, { ok: false, message: "Email atau password salah" });
+    }
 
-   string info = StringFormat(
-      "=== XAU/USD | M5 BRIDGE DETAIL ===\n"
-      "Bridge    : %s | Env: %s (%s)\n"
-      "Price     : Bid %.2f / Ask %.2f | Spread: %.1f pips\n"
-      "Account   : Bal %.2f | Eq %.2f\n"
-      "EMA %d/%d/%d : %.2f / %.2f / %.2f\n"
-      "Swing M5  : High %.2f | Low %.2f\n"
-      "Bias M5   : %s\n"
-      "SL/TP MT5 : %.1f pips / RR %.2f\n"
-      "Lock/Trail: %s | %s\n"
-      "Filters   : %s",
-      syncStatus,
-      InpAccountEnv,
-      _Symbol,
-      bid,
-      ask,
-      spreadPips,
-      balance,
-      equity,
-      InpEmaFastPeriod,
-      InpEmaMidPeriod,
-      InpEmaTrendPeriod,
-      emaFast,
-      emaMid,
-      emaTrend,
-      swingHigh,
-      swingLow,
-      biasStr,
-      InpDefaultSlPips,
-      InpRiskRewardRatio,
-      lockStr,
-      trailStr,
-      fltStr
-   );
+    if (req.method === "POST" && pathname === "/api/symbol") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      state.activeSymbol = FOCUSED_SYMBOL;
+      state.timeframe = LOCKED_TF;
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
+    }
 
-   ChartSetString(ChartID(), CHART_COMMENT, info);
-}
+    if (req.method === "POST" && pathname === "/api/broker/account") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      state.activeEnv = targetEnv;
+      const acc = getAccount(targetEnv);
 
-void AttachVisualIndicators()
-{
-   if(!InpShowEmaVisual) return;
-
-   long chartId = ChartID();
-   g_emaFastHandle  = iMA(_Symbol, LOCKED_TF, InpEmaFastPeriod, 0, MODE_EMA, PRICE_CLOSE);
-   g_emaMidHandle   = iMA(_Symbol, LOCKED_TF, InpEmaMidPeriod, 0, MODE_EMA, PRICE_CLOSE);
-   g_emaTrendHandle = iMA(_Symbol, LOCKED_TF, InpEmaTrendPeriod, 0, MODE_EMA, PRICE_CLOSE);
-
-   if(g_emaFastHandle != INVALID_HANDLE)  ChartIndicatorAdd(chartId, 0, g_emaFastHandle);
-   if(g_emaMidHandle != INVALID_HANDLE)   ChartIndicatorAdd(chartId, 0, g_emaMidHandle);
-   if(g_emaTrendHandle != INVALID_HANDLE) ChartIndicatorAdd(chartId, 0, g_emaTrendHandle);
-}
-
-string JsonEscape(string s)
-{
-   StringReplace(s, "\\", "\\\\");
-   StringReplace(s, "\"", "\\\"");
-   return s;
-}
-
-bool IsCmdDone(const string key)
-{
-   for(int i = 0; i < ArraySize(g_doneCmdKeys); i++) if(g_doneCmdKeys[i] == key) return true;
-   return false;
-}
-
-void MarkCmdDone(const string key)
-{
-   if(StringLen(key) == 0 || IsCmdDone(key)) return;
-   int n = ArraySize(g_doneCmdKeys);
-   if(n >= 400)
-   {
-      for(int i = 1; i < n; i++) g_doneCmdKeys[i - 1] = g_doneCmdKeys[i];
-      g_doneCmdKeys[n - 1] = key;
-      return;
-   }
-   ArrayResize(g_doneCmdKeys, n + 1);
-   g_doneCmdKeys[n] = key;
-}
-
-bool IsOrderAlreadyOpened(const string orderId)
-{
-   if(StringLen(orderId) == 0) return false;
-   for(int i = 0; i < ArraySize(g_doneOrderIds); i++) if(g_doneOrderIds[i] == orderId) return true;
-   return false;
-}
-
-void MarkOrderOpened(const string orderId)
-{
-   if(StringLen(orderId) == 0 || IsOrderAlreadyOpened(orderId)) return;
-   int n = ArraySize(g_doneOrderIds);
-   if(n >= 400)
-   {
-      for(int i = 1; i < n; i++) g_doneOrderIds[i - 1] = g_doneOrderIds[i];
-      g_doneOrderIds[n - 1] = orderId;
-      return;
-   }
-   ArrayResize(g_doneOrderIds, n + 1);
-   g_doneOrderIds[n] = orderId;
-}
-
-bool IsTicketClosedReported(ulong ticket)
-{
-   for(int i = 0; i < ArraySize(g_doneTickets); i++) if(g_doneTickets[i] == ticket) return true;
-   return false;
-}
-
-void MarkTicketClosedReported(ulong ticket)
-{
-   if(ticket == 0 || IsTicketClosedReported(ticket)) return;
-   int n = ArraySize(g_doneTickets);
-   if(n >= 500)
-   {
-      for(int i = 1; i < n; i++) g_doneTickets[i - 1] = g_doneTickets[i];
-      g_doneTickets[n - 1] = ticket;
-      return;
-   }
-   ArrayResize(g_doneTickets, n + 1);
-   g_doneTickets[n] = ticket;
-}
-
-string ExtractTagFromComment(string comment)
-{
-   int pos = StringFind(comment, "M5_");
-   if(pos < 0) return "";
-   string sub = StringSubstr(comment, pos + 3);
-   int sep = StringFind(sub, "|");
-   if(sep >= 0) sub = StringSubstr(sub, 0, sep);
-   StringTrimLeft(sub);
-   StringTrimRight(sub);
-   return sub;
-}
-
-void QueueClosedPositionReport(ulong ticket, string shortTag, bool isBuy, double openPrice, double closePrice, double profitUsd, string reason)
-{
-   if(ticket > 0 && IsTicketClosedReported(ticket)) return;
-   if(ticket > 0) MarkTicketClosedReported(ticket);
-
-   double pips = (isBuy ? (closePrice - openPrice) : (openPrice - closePrice)) / PIP;
-   string item = StringFormat(
-      "{\"ticket\":%I64u,\"shortTag\":\"%s\",\"closePrice\":%.2f,\"pips\":%.1f,\"profitUsd\":%.2f,\"closeReason\":\"%s\"}",
-      ticket,
-      JsonEscape(shortTag),
-      closePrice,
-      pips,
-      profitUsd,
-      JsonEscape(reason)
-   );
-
-   if(StringLen(g_pendingCloseJson) > 0) g_pendingCloseJson += ",";
-   g_pendingCloseJson += item;
-}
-
-void SyncClosedDealsFromHistory()
-{
-   static datetime lastScanTime = 0;
-   datetime now = TimeCurrent();
-   datetime fromTime = (lastScanTime > 0) ? (lastScanTime - 10) : (now - 3600);
-   lastScanTime = now;
-
-   if(!HistorySelect(fromTime, now + 60)) return;
-
-   int totalDeals = HistoryDealsTotal();
-   for(int i = 0; i < totalDeals; i++)
-   {
-      ulong dealTicket = HistoryDealGetTicket(i);
-      if(dealTicket == 0) continue;
-
-      if(HistoryDealGetString(dealTicket, DEAL_SYMBOL) != _Symbol) continue;
-      if((int)HistoryDealGetInteger(dealTicket, DEAL_MAGIC) != InpMagicNumber) continue;
-
-      long entryType = HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
-      if(entryType != DEAL_ENTRY_OUT && entryType != DEAL_ENTRY_OUT_BY) continue;
-
-      ulong posId = (ulong)HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
-      if(posId == 0 || IsTicketClosedReported(posId)) continue;
-
-      long dealType = HistoryDealGetInteger(dealTicket, DEAL_TYPE);
-      bool wasBuy   = (dealType == DEAL_TYPE_SELL);
-      double closePrice = HistoryDealGetDouble(dealTicket, DEAL_PRICE);
-      double profitUsd  = HistoryDealGetDouble(dealTicket, DEAL_PROFIT) +
-                          HistoryDealGetDouble(dealTicket, DEAL_SWAP) +
-                          HistoryDealGetDouble(dealTicket, DEAL_COMMISSION);
-      string comment    = HistoryDealGetString(dealTicket, DEAL_COMMENT);
-      string shortTag   = ExtractTagFromComment(comment);
-
-      double openPrice = closePrice;
-      for(int j = 0; j < totalDeals; j++)
-      {
-         ulong inDeal = HistoryDealGetTicket(j);
-         if(inDeal == 0) continue;
-         if((ulong)HistoryDealGetInteger(inDeal, DEAL_POSITION_ID) == posId &&
-            HistoryDealGetInteger(inDeal, DEAL_ENTRY) == DEAL_ENTRY_IN)
-         {
-            openPrice = HistoryDealGetDouble(inDeal, DEAL_PRICE);
-            if(StringLen(shortTag) == 0)
-               shortTag = ExtractTagFromComment(HistoryDealGetString(inDeal, DEAL_COMMENT));
-            break;
-         }
+      if (typeof body.syncBalanceFromBroker === "boolean") {
+        acc.syncBalanceFromBroker = body.syncBalanceFromBroker;
+        acc.brokerAccount.syncBalanceFromBroker = body.syncBalanceFromBroker;
+      }
+      if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
+        applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
       }
 
-      string reason = "SERVER_CLOSE";
-      long dealReason = HistoryDealGetInteger(dealTicket, DEAL_REASON);
-      if(dealReason == DEAL_REASON_SL) reason = "STOP_LOSS";
-      else if(dealReason == DEAL_REASON_TP) reason = "TP_TARGET";
-      else if(dealReason == DEAL_REASON_CLIENT) reason = "MANUAL_CLOSE";
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
+    }
 
-      QueueClosedPositionReport(posId, shortTag, wasBuy, openPrice, closePrice, profitUsd, reason);
-   }
-}
+    if (req.method === "GET" && pathname === "/api/state") {
+      const targetEnv = resolveRequestEnv(req, parsedUrl);
+      const dateParam = parsedUrl.searchParams.get("date") || "ALL";
+      const includeArchiveParam = parsedUrl.searchParams.get("includeArchive") !== "0";
+      return sendJson(
+        res,
+        200,
+        buildStateResponsePayload(targetEnv, "5", {
+          date: dateParam,
+          includeArchive: includeArchiveParam,
+        })
+      );
+    }
 
-int OnInit()
-{
-   if(!IsXauSymbol(_Symbol))
-   {
-      Alert("ERROR: EA ini dikunci khusus untuk XAU/USD! Simbol saat ini: ", _Symbol);
-      Print("[BRIDGE] Inisialisasi dibatalkan. Simbol bukan XAU: ", _Symbol);
-      return(INIT_FAILED);
-   }
-
-   if(_Period != LOCKED_TF)
-   {
-      Print("[BRIDGE] Mengalihkan chart dari ", EnumToString(_Period), " ke PERIOD_M5...");
-      ChartSetSymbolPeriod(0, _Symbol, LOCKED_TF);
-   }
-
-   trade.SetExpertMagicNumber(InpMagicNumber);
-   trade.SetDeviationInPoints(InpSlippagePoints);
-   trade.SetTypeFillingBySymbol(_Symbol);
-
-   AttachVisualIndicators();
-
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double sp  = (bid > 0 && ask > 0) ? NormalizeDouble((ask - bid) * 10.0, 2) : 0.0;
-   UpdateTopLeftComment("INIT", bid, ask, sp, AccountInfoDouble(ACCOUNT_BALANCE), AccountInfoDouble(ACCOUNT_EQUITY));
-
-   EventSetMillisecondTimer(MathMax(300, InpTickIntervalMs));
-   Print("[BRIDGE] Aktif | Scalp Mode | SL: ", InpDefaultSlPips, "p | RR: ", InpRiskRewardRatio,
-         " | Lock: ", InpProfitLockEnabled, " | Trail: ", InpTrailingStopEnabled, " | Filters: ", InpEnableScalpFilters);
-   return(INIT_SUCCEEDED);
-}
-
-void OnDeinit(const int reason)
-{
-   EventKillTimer();
-   Comment("");
-
-   long chartId = ChartID();
-   ObjectDelete(chartId, OBJ_SWING_HIGH);
-   ObjectDelete(chartId, OBJ_SWING_LOW);
-
-   if(g_emaFastHandle != INVALID_HANDLE)  { IndicatorRelease(g_emaFastHandle);  g_emaFastHandle = INVALID_HANDLE; }
-   if(g_emaMidHandle != INVALID_HANDLE)   { IndicatorRelease(g_emaMidHandle);   g_emaMidHandle = INVALID_HANDLE; }
-   if(g_emaTrendHandle != INVALID_HANDLE) { IndicatorRelease(g_emaTrendHandle); g_emaTrendHandle = INVALID_HANDLE; }
-
-   Print("[BRIDGE] Dihentikan. Reason: ", reason);
-}
-
-void OnTimer()
-{
-   ManageProfitLockAndTrailing();
-   SyncClosedDealsFromHistory();
-   SendTickAndPollCommands();
-}
-
-void OnTick()
-{
-   ManageProfitLockAndTrailing();
-
-   static uint lastSyncMs = 0;
-   uint nowMs = GetTickCount();
-   uint intervalMs = (uint)MathMax(300, InpTickIntervalMs);
-   if(nowMs - lastSyncMs >= intervalMs)
-   {
-      lastSyncMs = nowMs;
-      SyncClosedDealsFromHistory();
-      SendTickAndPollCommands();
-   }
-}
-
-void SendTickAndPollCommands()
-{
-   if(g_isPolling || !IsXauSymbol(_Symbol)) return;
-
-   double bid     = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double ask     = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   int    digits  = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
-   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
-   double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
-
-   if(bid <= 0 || ask <= 0) return;
-
-   g_isPolling = true;
-
-   double spreadPrice = ask - bid;
-   double spreadPips  = NormalizeDouble(spreadPrice * 10.0, 2);
-   double midPrice    = NormalizeDouble((bid + ask) / 2.0, digits);
-   datetime m5BarTime = iTime(_Symbol, LOCKED_TF, 0);
-
-   string closedPart = "";
-   if(StringLen(g_pendingCloseJson) > 0)
-   {
-      closedPart = ",\"closedPositions\":[" + g_pendingCloseJson + "]";
-   }
-
-   string payload = StringFormat(
-      "{\"symbol\":\"%s\",\"brokerSymbol\":\"%s\",\"timeframe\":\"%s\",\"env\":\"%s\",\"price\":%.2f,\"bid\":%.2f,\"ask\":%.2f,\"spreadPips\":%.2f,\"balance\":%.2f,\"equity\":%.2f,\"barTime\":%I64d,\"source\":\"MT5_XAU_M5_LIVE\"%s}",
-      LOCKED_SYMBOL_LABEL,
-      _Symbol,
-      LOCKED_TF_LABEL,
-      InpAccountEnv,
-      midPrice,
-      bid,
-      ask,
-      spreadPips,
-      balance,
-      equity,
-      (long)m5BarTime,
-      closedPart
-   );
-
-   char postData[];
-   StringToCharArray(payload, postData, 0, StringLen(payload));
-
-   char resultData[];
-   string resultHeaders;
-   string headers = "Content-Type: application/json\r\n"
-                    "X-Symbol: XAU/USD\r\n"
-                    "X-Account-Env: " + InpAccountEnv + "\r\n";
-
-   if(StringLen(InpBridgeToken) > 0)
-   {
-      headers += "X-Bridge-Token: " + InpBridgeToken + "\r\n";
-   }
-
-   ResetLastError();
-   int res = WebRequest("POST", InpServerUrl, headers, 2500, postData, resultData, resultHeaders);
-   g_isPolling = false;
-
-   if(res == 200)
-   {
-      g_pendingCloseJson = "";
-      UpdateTopLeftComment("SYNC OK", bid, ask, spreadPips, balance, equity);
-      string responseStr = CharArrayToString(resultData, 0, ArraySize(resultData));
-      if(StringFind(responseStr, "\"needHistory\":true") >= 0) SendHistory();
-      ProcessServerCommands(responseStr);
-   }
-   else if(res == -1)
-   {
-      int err = GetLastError();
-      UpdateTopLeftComment("WEBREQUEST ERR " + IntegerToString(err), bid, ask, spreadPips, balance, equity);
-      Print("[BRIDGE] WebRequest gagal (Error ", err, "). Pastikan URL ", InpServerUrl, " sudah diizinkan di Tools -> Options -> Expert Advisors.");
-   }
-   else
-   {
-      UpdateTopLeftComment("HTTP " + IntegerToString(res), bid, ask, spreadPips, balance, equity);
-   }
-}
-
-void SendHistory()
-{
-   if(TimeCurrent() - g_lastHistoryAt < 30) return;
-   g_lastHistoryAt = TimeCurrent();
-
-   MqlRates r[];
-   ArraySetAsSeries(r, false);
-   int n = CopyRates(_Symbol, LOCKED_TF, 0, 200, r);
-   if(n < 30) return;
-
-   long offset = (long)MathRound((double)(TimeCurrent() - TimeGMT()) / 900.0) * 900;
-
-   string json = "{\"bars\":[";
-   for(int i = 0; i < n; i++)
-   {
-      if(i > 0) json += ",";
-      json += StringFormat("{\"time\":%I64d,\"open\":%.2f,\"high\":%.2f,\"low\":%.2f,\"close\":%.2f}",
-                           (long)r[i].time - offset, r[i].open, r[i].high, r[i].low, r[i].close);
-   }
-   json += "]}";
-
-   char post[];
-   StringToCharArray(json, post, 0, StringLen(json));
-   char result[];
-   string resHeaders;
-   string headers = "Content-Type: application/json\r\nX-Account-Env: " + InpAccountEnv + "\r\n";
-   if(StringLen(InpBridgeToken) > 0) headers += "X-Bridge-Token: " + InpBridgeToken + "\r\n";
-
-   string url = InpServerUrl;
-   StringReplace(url, "/api/mt5/tick", "/api/mt5/history");
-
-   ResetLastError();
-   int res = WebRequest("POST", url, headers, 8000, post, result, resHeaders);
-   if(res == 200) Print("[BRIDGE] Riwayat ", n, " candle M5 terkirim ke server.");
-}
-
-void ClosePositionsByCommand(string targetOrderId, string targetShortTag, string targetSide)
-{
-   bool closeAll = (targetOrderId == "ALL" || (StringLen(targetOrderId) == 0 && StringLen(targetShortTag) == 0 && StringLen(targetSide) == 0));
-   bool closedAny = false;
-
-   if(!closeAll)
-   {
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
-      {
-         ulong ticket = PositionGetTicket(i);
-         if(ticket == 0) continue;
-         if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-         if(PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
-
-         string comment = PositionGetString(POSITION_COMMENT);
-         string posTag  = ExtractTagFromComment(comment);
-
-         bool tagMatch = (StringLen(targetShortTag) > 0 && posTag == targetShortTag) ||
-                         (StringLen(targetOrderId) > 0 && (posTag == targetOrderId || StringFind(comment, targetOrderId) >= 0));
-
-         if(tagMatch)
-         {
-            if(trade.PositionClose(ticket))
-            {
-               closedAny = true;
-               PrintFormat("[BRIDGE] Posisi #%I64u langsung ditutup (tag=%s)", ticket, posTag);
-            }
-            else
-            {
-               PrintFormat("[BRIDGE] Gagal menutup #%I64u: %d %s", ticket, trade.ResultRetcode(), trade.ResultRetcodeDescription());
-            }
-         }
+    if (req.method === "GET" && pathname === "/api/logs") {
+      const linesLimit = Math.min(200, Math.max(10, Number(parsedUrl.searchParams.get("lines") || 80)));
+      if (!fs.existsSync(LOG_FILE_PATH)) {
+        return sendJson(res, 200, { ok: true, lines: [], logFile: LOG_FILE_PATH });
       }
-   }
+      const raw = fs.readFileSync(LOG_FILE_PATH, "utf8");
+      const allLines = raw.split(/\r?\n/).filter(Boolean);
+      return sendJson(res, 200, {
+        ok: true,
+        logFile: LOG_FILE_PATH,
+        lines: allLines.slice(-linesLimit),
+      });
+    }
 
-   if(closeAll || !closedAny)
-   {
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
-      {
-         ulong ticket = PositionGetTicket(i);
-         if(ticket == 0) continue;
-         if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-         if(PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+    if (req.method === "POST" && pathname === "/api/settings") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      state.activeEnv = targetEnv;
+      const acc = getAccount(targetEnv);
 
-         long posType = PositionGetInteger(POSITION_TYPE);
-         string posSide = (posType == POSITION_TYPE_BUY) ? "BUY" : "SELL";
-
-         if(!closeAll && StringLen(targetSide) > 0 && posSide != targetSide) continue;
-
-         if(trade.PositionClose(ticket))
-         {
-            closedAny = true;
-            PrintFormat("[BRIDGE] Posisi #%I64u ditutup via Magic/Side (%s)", ticket, posSide);
-            if(!closeAll) break;
-         }
-         else
-         {
-            PrintFormat("[BRIDGE] Gagal menutup #%I64u: %d %s", ticket, trade.ResultRetcode(), trade.ResultRetcodeDescription());
-         }
+      if (body.riskConfig) {
+        acc.riskConfig = { ...acc.riskConfig, ...body.riskConfig };
       }
-   }
-
-   if(closedAny)
-   {
-      SyncClosedDealsFromHistory();
-   }
-}
-
-void ProcessServerCommands(string json)
-{
-   int searchFrom = 0;
-   while(true)
-   {
-      int idxOpen  = StringFind(json, "\"action\":\"OPEN\"", searchFrom);
-      int idxClose = StringFind(json, "\"action\":\"CLOSE\"", searchFrom);
-
-      int cmdIdx = -1;
-      string act = "";
-      if(idxOpen >= 0 && (idxClose < 0 || idxOpen < idxClose))
-      {
-         cmdIdx = idxOpen;
-         act = "OPEN";
+      if (body.sessionConfig) {
+        state.sessionConfig = { ...state.sessionConfig, ...body.sessionConfig };
       }
-      else if(idxClose >= 0)
-      {
-         cmdIdx = idxClose;
-         act = "CLOSE";
+      if (body.newsConfig) {
+        state.newsConfig = { ...state.newsConfig, ...body.newsConfig };
       }
-      else
-      {
-         break;
+      if (typeof body.syncBalanceFromBroker === "boolean") {
+        acc.syncBalanceFromBroker = body.syncBalanceFromBroker;
+        acc.brokerAccount.syncBalanceFromBroker = body.syncBalanceFromBroker;
+      }
+      if (body.initialBalance !== undefined && !Number.isNaN(Number(body.initialBalance))) {
+        const nextInit = Math.max(0, Number(body.initialBalance));
+        acc.initialBalance = nextInit;
+        const totalClosedUsd = (acc.journal || [])
+          .filter((j) => j.side !== "SKIP")
+          .reduce((sum, j) => sum + Number(j.profitUsd || 0), 0);
+        if (body.rebaseBalanceToInitial || acc.syncBalanceFromBroker === false || Math.abs(acc.balance - nextInit) > nextInit * 20) {
+          acc.balance = Number((nextInit + totalClosedUsd).toFixed(2));
+          acc.equity = acc.balance;
+          acc.balanceAnchor = {
+            date: getTodayIsoWib(),
+            balance: acc.balance,
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      }
+      if (body.currentSpreadPips !== undefined && !Number.isNaN(Number(body.currentSpreadPips))) {
+        const sp = Number(body.currentSpreadPips);
+        acc.currentSpreadPips = sp;
+        acc.spreadBySymbol = { [FOCUSED_SYMBOL]: sp };
       }
 
-      searchFrom = cmdIdx + 12;
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
+    }
 
-      string cmdId    = ExtractJsonString(json, "id", cmdIdx);
-      string orderId  = ExtractJsonString(json, "orderId", cmdIdx);
-      string shortTag = ExtractJsonString(json, "shortTag", cmdIdx);
-      string side     = ExtractJsonString(json, "side", cmdIdx);
-      string uniqueKey = act + "_" + (StringLen(cmdId) > 0 ? cmdId : orderId + "_" + IntegerToString(cmdIdx));
+    if (req.method === "POST" && pathname === "/api/mode") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
 
-      if(IsCmdDone(uniqueKey)) continue;
+      if (typeof body.isAutoExec === "boolean") acc.isAutoExec = body.isAutoExec;
+      if (typeof body.isPaused === "boolean") acc.isPaused = body.isPaused;
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
+    }
 
-      if(act == "CLOSE")
-      {
-         ClosePositionsByCommand(orderId, shortTag, side);
-         MarkCmdDone(uniqueKey);
-         continue;
+    if (req.method === "POST" && pathname === "/api/trade/manual") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const action = String(body.action || "BUY").toUpperCase();
+      const result = await openSignalPositions(targetEnv, action, null, null, "MANUAL");
+      if (!result.ok) {
+        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", ...buildStateResponsePayload(targetEnv, "5") });
+      }
+      return sendJson(res, 200, { ok: true, opened: result.opened, ...buildStateResponsePayload(targetEnv, "5") });
+    }
+
+    if (req.method === "POST" && pathname === "/api/trade/close") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      const targetId = body.id;
+      const currentPrice = getCurrentPrice();
+
+      if (targetId === "ALL") {
+        const list = [...acc.openPositions];
+        if (!list.length) {
+          queueMt5Command(acc.env, {
+            action: "CLOSE",
+            orderId: "ALL",
+            shortTag: "",
+            symbol: FOCUSED_SYMBOL,
+            brokerSymbol: XAU_SPEC.brokerSymbol,
+            reason: "MANUAL_CLOSE_ALL",
+          });
+          return sendJson(res, 200, { ok: true, closedCount: 0, ...buildStateResponsePayload(targetEnv, "5") });
+        }
+        for (const pos of list) {
+          executeInstantCloseAndNotifyMt5(acc, pos, "MANUAL_CLOSE_ALL", currentPrice);
+        }
+      } else {
+        const pos = acc.openPositions.find((p) => String(p.id) === String(targetId));
+        if (!pos) {
+          return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", ...buildStateResponsePayload(targetEnv, "5") });
+        }
+        executeInstantCloseAndNotifyMt5(acc, pos, "MANUAL_CLOSE", currentPrice);
       }
 
-      if(act == "OPEN")
-      {
-         string dedupId = StringLen(shortTag) > 0 ? shortTag : orderId;
-         if(StringLen(dedupId) > 0 && IsOrderAlreadyOpened(dedupId)) continue;
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      return sendJson(res, 200, { ok: true, status: "CLOSED", ...buildStateResponsePayload(targetEnv, "5") });
+    }
 
-         double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-         double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+    if (req.method === "POST" && pathname === "/api/journal/delete") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      const targetId = String(body.id || "").trim();
 
-         string blockReason = "";
-         if(!CanExecuteScalpEntry(bid, ask, blockReason))
-         {
-            MarkCmdDone(uniqueKey);
-            Print("[BRIDGE] OPEN dibatalkan oleh filter scalp: ", blockReason);
-            continue;
-         }
-
-         double lot = ExtractJsonDouble(json, "lot", cmdIdx);
-         if(lot <= 0) lot = 0.01;
-         double minLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-         double maxLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
-         double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-         lot = MathMax(minLot, MathMin(maxLot, MathRound(lot / lotStep) * lotStep));
-
-         double serverSlPips = InpUseServerSlTp ? ExtractJsonDouble(json, "slPips", cmdIdx) : 0.0;
-         double serverTpPips = InpUseServerSlTp ? ExtractJsonDouble(json, "tpPips", cmdIdx) : 0.0;
-
-         string commentTag = "M5_" + (StringLen(shortTag) > 0 ? shortTag : orderId);
-         if(StringLen(commentTag) > 25) commentTag = StringSubstr(commentTag, 0, 25);
-
-         bool executed = false;
-         double slPrice = 0.0;
-         double tpPrice = 0.0;
-
-         if(side == "BUY")
-         {
-            CalcBrokerSlTp(true, ask, serverSlPips, serverTpPips, slPrice, tpPrice);
-            executed = trade.Buy(lot, _Symbol, ask, slPrice, tpPrice, commentTag);
-         }
-         else if(side == "SELL")
-         {
-            CalcBrokerSlTp(false, bid, serverSlPips, serverTpPips, slPrice, tpPrice);
-            executed = trade.Sell(lot, _Symbol, bid, slPrice, tpPrice, commentTag);
-         }
-
-         if(StringLen(dedupId) > 0) MarkOrderOpened(dedupId);
-         MarkCmdDone(uniqueKey);
-
-         if(executed)
-            PrintFormat("[BRIDGE] Order M5 dieksekusi: %s %.2f lot | SL: %.2f | TP: %.2f | Tag: %s", side, lot, slPrice, tpPrice, commentTag);
-         else
-            Print("[BRIDGE] Gagal eksekusi order: ", side, " | Retcode: ", trade.ResultRetcode(), " - ", trade.ResultRetcodeDescription());
+      if (!targetId) {
+        return sendJson(res, 400, { ok: false, message: "ID transaksi wajib diisi" });
       }
-   }
-}
 
-string ExtractJsonString(string json, string key, int startPos = 0)
-{
-   string pattern = "\"" + key + "\":\"";
-   int p1 = StringFind(json, pattern, startPos);
-   if(p1 < 0) return "";
-   p1 += StringLen(pattern);
-   int p2 = StringFind(json, "\"", p1);
-   if(p2 < 0) return "";
-   return StringSubstr(json, p1, p2 - p1);
-}
+      const beforeActive = acc.journal.length;
+      const beforeArchive = acc.archivedJournal.length;
+      acc.journal = acc.journal.filter((row) => String(row.id) !== targetId);
+      acc.archivedJournal = acc.archivedJournal.filter((row) => String(row.id) !== targetId);
 
-double ExtractJsonDouble(string json, string key, int startPos = 0)
-{
-   string pattern = "\"" + key + "\":";
-   int p1 = StringFind(json, pattern, startPos);
-   if(p1 < 0) return 0.0;
-   p1 += StringLen(pattern);
-   int p2 = p1;
-   while(p2 < StringLen(json))
-   {
-      ushort ch = StringGetCharacter(json, p2);
-      if((ch >= '0' && ch <= '9') || ch == '.' || ch == '-') p2++;
-      else break;
-   }
-   return StringToDouble(StringSubstr(json, p1, p2 - p1));
+      if (acc.journal.length === beforeActive && acc.archivedJournal.length === beforeArchive) {
+        return sendJson(res, 404, { ok: false, message: "Transaksi tidak ditemukan" });
+      }
+
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      return sendJson(res, 200, {
+        ok: true,
+        deletedId: targetId,
+        ...buildStateResponsePayload(targetEnv, "5", {
+          date: body.date || "ALL",
+          includeArchive: true,
+        }),
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/journal/reset") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      const keepHistory = body.keepHistory !== false;
+      const targetBalance =
+        body.setBalance !== undefined && !Number.isNaN(Number(body.setBalance))
+          ? Math.max(0, Number(body.setBalance))
+          : Number(acc.initialBalance || 100);
+
+      if (keepHistory && Array.isArray(acc.journal) && acc.journal.length > 0) {
+        const existingArchiveIds = new Set((acc.archivedJournal || []).map((x) => String(x.id)));
+        const toArchive = acc.journal
+          .filter((x) => x && x.id && !existingArchiveIds.has(String(x.id)))
+          .map((x) => ({ ...x, pair: FOCUSED_SYMBOL, timeframe: LOCKED_TF, archived: true }));
+        acc.archivedJournal = [...toArchive, ...(acc.archivedJournal || [])].slice(0, 1500);
+      } else if (!keepHistory) {
+        acc.archivedJournal = [];
+      }
+
+      const cleanBalance = Number(targetBalance.toFixed(2));
+      acc.initialBalance = cleanBalance;
+      acc.balance = cleanBalance;
+      acc.equity = cleanBalance;
+      acc.openPositions = [];
+      acc.journal = [];
+      acc.balanceAnchor = {
+        date: getTodayIsoWib(),
+        balance: cleanBalance,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (acc.brokerAccount) {
+        acc.brokerAccount.balance = cleanBalance;
+        acc.brokerAccount.equity = cleanBalance;
+      }
+
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      return sendJson(res, 200, {
+        ok: true,
+        message: "Saldo disetel sesuai target dan riwayat tetap tersimpan di arsip",
+        ...buildStateResponsePayload(targetEnv, "5", {
+          date: "ALL",
+          includeArchive: true,
+        }),
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/import-backtest") {
+      const body = await readJsonBody(req);
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      const trades = Array.isArray(body.trades) ? body.trades : [];
+      const replaceExisting = Boolean(body.replaceExisting);
+
+      const normalized = trades.map((t, idx) => ({
+        id: t.id || `bt_${targetEnv}_${Date.now()}_${idx}`,
+        env: targetEnv,
+        pair: FOCUSED_SYMBOL,
+        timeframe: LOCKED_TF,
+        side: String(t.side || "BUY").toUpperCase(),
+        lot: Number(t.lot || 0.01),
+        entry: Number(t.entry || getCurrentPrice()),
+        slPips: Number(t.slPips || 8),
+        tpPips: Number(t.tpPips || 8),
+        pips: Number(t.pips || 0),
+        score: Number(t.score || 75),
+        r: Number(t.r || 0),
+        profitUsd: Number(t.profitUsd ?? 0),
+        date: t.date || getTodayIsoWib(),
+        time: t.time || getNowTimeWib(),
+        archived: false,
+      }));
+
+      acc.journal = replaceExisting ? normalized : [...normalized, ...acc.journal];
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(targetEnv, "5") });
+    }
+
+    if (req.method === "POST" && (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick")) {
+      const body = await readJsonBody(req);
+
+      if (MT5_BRIDGE_TOKEN) {
+        const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
+        if (incomingToken !== MT5_BRIDGE_TOKEN) {
+          return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
+        }
+      }
+
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      lastMt5HeartbeatAt[targetEnv] = Date.now();
+      lastMt5SymbolTickAt = Date.now();
+
+      if (body.bid !== undefined && !Number.isNaN(Number(body.bid))) {
+        latestQuoteByEnv[targetEnv].bid = Number(body.bid);
+      }
+      if (body.ask !== undefined && !Number.isNaN(Number(body.ask))) {
+        latestQuoteByEnv[targetEnv].ask = Number(body.ask);
+      }
+
+      const confirmedClosed = processMt5CloseConfirmations(acc, body);
+
+      if (body.spreadPips !== undefined && !Number.isNaN(Number(body.spreadPips))) {
+        const sp = Number(body.spreadPips);
+        acc.currentSpreadPips = sp;
+        acc.spreadBySymbol = { [FOCUSED_SYMBOL]: sp };
+      }
+      if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
+        applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
+      }
+      if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
+        const feedLabel = String(body.source || "MT5_XAU_LIVE").trim();
+        applyIncomingPrice(Number(body.price), feedLabel);
+      } else {
+        monitorAllAccountsPositions();
+        if (confirmedClosed) {
+          saveStateToDisk(true);
+        }
+        broadcastStateToClients(targetEnv, confirmedClosed);
+      }
+
+      const queuedCommands = Array.isArray(pendingMt5Commands[targetEnv]) ? [...pendingMt5Commands[targetEnv]] : [];
+      pendingMt5Commands[targetEnv] = [];
+
+      return sendJson(res, 200, {
+        ok: true,
+        symbol: FOCUSED_SYMBOL,
+        timeframe: LOCKED_TF,
+        broker: "exness",
+        env: targetEnv,
+        feedSource: liveFeedSource,
+        balance: acc.balance,
+        equity: acc.equity,
+        livePrice: getCurrentPrice(),
+        aiEvaluation: getSymbolEval(),
+        commands: queuedCommands,
+        needHistory: !barsAreReal,
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/mt5/close-confirm") {
+      const body = await readJsonBody(req);
+
+      if (MT5_BRIDGE_TOKEN) {
+        const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
+        if (incomingToken !== MT5_BRIDGE_TOKEN) {
+          return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
+        }
+      }
+
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      lastMt5HeartbeatAt[targetEnv] = Date.now();
+      lastMt5SymbolTickAt = Date.now();
+
+      const confirmedClosed = processMt5CloseConfirmations(acc, body);
+      if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
+        applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
+      }
+
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      return sendJson(res, 200, {
+        ok: true,
+        confirmedClosed,
+        ...buildStateResponsePayload(targetEnv, "5"),
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/mt5/history") {
+      const body = await readJsonBody(req);
+
+      if (MT5_BRIDGE_TOKEN) {
+        const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
+        if (incomingToken !== MT5_BRIDGE_TOKEN) {
+          return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
+        }
+      }
+
+      const src = Array.isArray(body.bars) ? body.bars : [];
+      const clean = src
+        .map((b) => ({
+          time: Math.floor(Number(b.time)),
+          open: Number(Number(b.open).toFixed(2)),
+          high: Number(Number(b.high).toFixed(2)),
+          low: Number(Number(b.low).toFixed(2)),
+          close: Number(Number(b.close).toFixed(2)),
+        }))
+        .filter((b) => [b.time, b.open, b.high, b.low, b.close].every(Number.isFinite) && b.time > 0 && b.low > 10 && b.high >= b.low)
+        .sort((a, b) => a.time - b.time)
+        .slice(-200);
+
+      if (clean.length < 30) {
+        return sendJson(res, 400, { ok: false, message: "Candle terlalu sedikit atau tidak valid", received: src.length });
+      }
+
+      state.bars = clean;
+      state.barsBySymbol = { [FOCUSED_SYMBOL]: clean };
+      barsAreReal = true;
+      const lastClose = clean[clean.length - 1].close;
+      const evalM5 = evaluateM5ScalpSetup(clean, lastClose);
+      state.aiEvaluation = evalM5;
+      state.evalBySymbol = { [FOCUSED_SYMBOL]: evalM5 };
+      saveStateToDisk();
+      broadcastStateToClients(state.activeEnv, true);
+      return sendJson(res, 200, { ok: true, count: clean.length });
+    }
+
+    return sendJson(res, 404, { ok: false, message: "Endpoint tidak ditemukan" });
+  } catch (err) {
+    writeVpsLog("ERROR", "HTTP_SERVER", err.message || "Internal Server Error", { path: pathname });
+    return sendJson(res, 500, { ok: false, message: err.message || "Internal Server Error" });
+  }
+});
+
+wss = new WebSocketServer({ server, path: "/ws" });
+wss.on("connection", (ws, req) => {
+  const reqUrl = new URL(req.url || "/ws", `http://${req.headers.host || "localhost"}`);
+  ws.clientEnv = normalizeEnv(reqUrl.searchParams.get("env") || state.activeEnv || "demo");
+  ws.clientDate = reqUrl.searchParams.get("date") || "ALL";
+
+  sendWsPayloadToClient(ws, ws.clientEnv, { date: ws.clientDate });
+
+  ws.on("message", (raw) => {
+    try {
+      const msg = JSON.parse(String(raw));
+      if (msg?.type === "ping") {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+        }
+      } else if (msg?.type === "subscribe") {
+        if (msg.env) ws.clientEnv = normalizeEnv(msg.env);
+        if (msg.date !== undefined) ws.clientDate = String(msg.date || "ALL");
+        sendWsPayloadToClient(ws, ws.clientEnv, { date: ws.clientDate });
+      }
+    } catch {}
+  });
+});
+
+loadStateFromDisk();
+writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
+  broker: "exness",
+  symbol: FOCUSED_SYMBOL,
+  timeframe: LOCKED_TF,
+  wsPath: "/ws",
+  stateFile: STATE_FILE_PATH,
+  executionMode: EXECUTION_MODE,
+  feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
+  minAiScore: MIN_AI_SCORE,
+});
+
+if (LIVE_PRICE_API_KEY) {
+  connectRealtimePriceWebSocket();
+  fetchRealtimeRestBackup();
+  setInterval(fetchRealtimeRestBackup, LIVE_POLL_INTERVAL_MS);
 }
+setInterval(advanceMarketTick, 500);
+
+process.on("SIGTERM", () => {
+  isShuttingDown = true;
+  saveStateToDisk(true);
+  if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+  if (wsBroadcastTimer) clearTimeout(wsBroadcastTimer);
+  if (priceWs) {
+    try { priceWs.close(); } catch {}
+  }
+  if (wss) {
+    try { wss.close(); } catch {}
+  }
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT} (HTTP + WS /ws • ${FOCUSED_SYMBOL} ${LOCKED_TF})`);
+});

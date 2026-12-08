@@ -13,18 +13,18 @@ const TERMINAL_EMAIL = String(process.env.TERMINAL_EMAIL || "jessicantik@gmail.c
 const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicanti");
 const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
-const SERVER_AUTO_OPEN = String(process.env.SERVER_AUTO_OPEN || "false").trim().toLowerCase() === "true";
+const SERVER_AUTO_OPEN = String(process.env.SERVER_AUTO_OPEN || "true").trim().toLowerCase() === "true";
 const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
 const WS_BROADCAST_MIN_INTERVAL_MS = Math.max(50, Number(process.env.WS_BROADCAST_MIN_INTERVAL_MS || 120));
 const CLOSE_CONFIRM_TIMEOUT_MS = Math.max(3000, Number(process.env.CLOSE_CONFIRM_TIMEOUT_MS || 15000));
 const LOCKED_TF = "M5";
-let barsAreReal = false; // true setelah EA mengirim candle asli dari MT5
+let barsAreReal = false;
 const FOCUSED_SYMBOL = "XAU/USD";
 
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || "").trim();
 const GEMINI_MODEL = String(process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
 const GEMINI_FALLBACK_MODEL = String(process.env.GEMINI_FALLBACK_MODEL || "").trim();
-const GEMINI_EVAL_COOLDOWN_MS = Math.max(5000, Number(process.env.GEMINI_EVAL_COOLDOWN_MS || 30000));
+const GEMINI_EVAL_COOLDOWN_MS = Math.max(5000, Number(process.env.GEMINI_EVAL_COOLDOWN_MS || 25000));
 const GEMINI_TIMEOUT_MS = Math.max(2000, Number(process.env.GEMINI_TIMEOUT_MS || 8000));
 const GEMINI_BACKOFF_MS = Math.max(15000, Number(process.env.GEMINI_BACKOFF_MS || 60000));
 
@@ -191,10 +191,10 @@ const DEFAULT_RISK_CONFIG = {
   fixedLot: 0.01,
   riskPercent: 1.0,
   maxLot: 0.5,
-  entriesPerSignal: 2,
+  entriesPerSignal: 1,
   quickCloseEnabled: true,
   quickClosePips: 5.0,
-  quickCloseUsd: 0.5,
+  quickCloseUsd: 0.1,
   slPipsDefault: 10.0,
   maxLossUsdPerPos: 1.5,
   rrTarget: 1.5,
@@ -991,6 +991,22 @@ async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
   }
 }
 
+function triggerWebAutoSignalIfNeeded(envName, evalObj) {
+  if (!SERVER_AUTO_OPEN) return;
+  const targetAcc = getAccount(envName);
+  if (!targetAcc.isAutoExec || targetAcc.isPaused) return;
+  if (targetAcc.openPositions.length > 0) return;
+  if (Date.now() - Number(targetAcc.lastAutoSignalAt || 0) < 45000) return;
+  if (!evalObj || evalObj.decision !== "VALID" || Number(evalObj.score || 0) < MIN_AI_SCORE) return;
+
+  const guard = checkGuards(targetAcc);
+  if (guard.blocked) return;
+
+  targetAcc.lastAutoSignalAt = Date.now();
+  const entriesCount = Math.max(1, Number(targetAcc.riskConfig?.entriesPerSignal || 1));
+  openSignalPositions(envName, evalObj.side, evalObj.score, entriesCount, evalObj.engine || "WEB_SIGNAL");
+}
+
 function triggerGeminiEvaluationIfNeeded(envName, bars, cleanPrice, localEval) {
   if (!GEMINI_API_KEY) return;
   if (Date.now() < geminiBackoffUntil) return;
@@ -1005,31 +1021,11 @@ function triggerGeminiEvaluationIfNeeded(envName, bars, cleanPrice, localEval) {
   lastGeminiCallAt = Date.now();
 
   evaluateWithGemini(bars, cleanPrice, localEval, acc.currentSpreadPips)
-    .then(async (aiEval) => {
+    .then((aiEval) => {
       state.aiEvaluation = aiEval;
       state.evalBySymbol = { [FOCUSED_SYMBOL]: aiEval };
       broadcastStateToClients(state.activeEnv, false);
-
-      const targetAcc = getAccount(envName);
-      const mt5SymRecent = Date.now() - lastMt5SymbolTickAt < 10000;
-      const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
-
-      if (
-        SERVER_AUTO_OPEN &&
-        (!mt5SymRecent || mt5Recent) &&
-        targetAcc.isAutoExec &&
-        !targetAcc.isPaused &&
-        targetAcc.openPositions.length === 0 &&
-        Date.now() - Number(targetAcc.lastAutoSignalAt || 0) >= 45000 &&
-        aiEval.decision === "VALID" &&
-        aiEval.score >= MIN_AI_SCORE
-      ) {
-        const guard = checkGuards(targetAcc);
-        if (!guard.blocked) {
-          targetAcc.lastAutoSignalAt = Date.now();
-          await openSignalPositions(envName, aiEval.side, aiEval.score, null, "GEMINI_M5");
-        }
-      }
+      triggerWebAutoSignalIfNeeded(envName, aiEval);
     })
     .finally(() => {
       geminiInFlight = false;
@@ -1145,10 +1141,35 @@ function recordMt5OpenedPosition(acc, body = {}) {
   const side = String(body.side || body.action || "").toUpperCase();
   if (side !== "BUY" && side !== "SELL") return null;
 
+  const incomingOrderId = String(body.orderId || "").trim();
   const ticketNum = Number(body.ticket || body.positionTicket || 0);
   const ticketStr = ticketNum > 0 ? String(ticketNum) : "";
+
+  if (incomingOrderId) {
+    const byOrderIdx = acc.openPositions.findIndex((p) => p && String(p.id) === incomingOrderId);
+    if (byOrderIdx !== -1) {
+      const existing = acc.openPositions[byOrderIdx];
+      if (ticketNum > 0) {
+        existing.ticket = ticketNum;
+        existing.mt5Ticket = ticketNum;
+      }
+      if (body.openPrice !== undefined && Number(body.openPrice) > 10) {
+        existing.entry = Number(Number(body.openPrice).toFixed(2));
+      }
+      if (body.sl !== undefined && Number(body.sl) > 0) {
+        existing.slCurrent = Number(Number(body.sl).toFixed(2));
+      }
+      if (body.tp !== undefined && Number(body.tp) > 0) {
+        existing.tp = Number(Number(body.tp).toFixed(2));
+      }
+      existing.status = "OPEN";
+      existing.source = String(body.source || existing.source || "MT5_WEB_SIGNAL");
+      return existing;
+    }
+  }
+
   const posId =
-    String(body.orderId || "").trim() ||
+    incomingOrderId ||
     (ticketStr ? `mt5_${acc.env}_${ticketStr}` : `pos_${acc.env}_XAUUSD_${Date.now()}`);
 
   const exists = acc.openPositions.some(
@@ -1189,7 +1210,7 @@ function recordMt5OpenedPosition(acc, body = {}) {
     mt5Ticket: ticketNum > 0 ? ticketNum : null,
     env: acc.env,
     pair: FOCUSED_SYMBOL,
-    leg: String(body.leg || "MT5 Local"),
+    leg: String(body.leg || "Web Signal"),
     timeframe: LOCKED_TF,
     side,
     lot: Number(Math.max(0.01, lot).toFixed(2)),
@@ -1203,7 +1224,7 @@ function recordMt5OpenedPosition(acc, body = {}) {
     floatingR: 0,
     status: "OPEN",
     lockStatus: "ACTIVE",
-    source: String(body.source || "MT5_LOCAL_EXEC"),
+    source: String(body.source || "MT5_WEB_SIGNAL"),
     openedAt: new Date().toISOString(),
   };
 
@@ -1216,7 +1237,7 @@ function recordMt5OpenedPosition(acc, body = {}) {
   writeVpsLog(
     "INFO",
     "MT5_OPEN",
-    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} dibuka langsung dari MT5`,
+    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} terkonfirmasi terbuka di MT5`,
     {
       id: pos.id,
       ticket: pos.ticket,
@@ -1320,7 +1341,7 @@ function markPositionClosing(acc, pos, reasonLabel, targetClosePrice = null) {
     writeVpsLog(
       "INFO",
       "CLOSING_POS",
-      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} ${pos.id} berstatus CLOSING (menunggu konfirmasi MT5)`,
+      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} ${pos.id} berstatus CLOSING (perintah CLOSE dikirim ke MT5)`,
       { reason: pos.closeReason, price: pos.closingPriceEstimate }
     );
   }
@@ -1449,6 +1470,8 @@ function monitorAccountPositions(acc) {
   const currentPrice = getCurrentPrice();
   const cfg = acc.riskConfig || {};
   const maxLossUsdPerPos = Number(cfg.maxLossUsdPerPos ?? 0);
+  const quickCloseEnabled = Boolean(cfg.quickCloseEnabled);
+  const quickCloseUsd = Number(cfg.quickCloseUsd ?? 0);
   const lockEnabled = Boolean(cfg.profitLockEnabled);
   const lockTriggerR = Number(cfg.lockTriggerR ?? 0.6);
   const lockSecureR = Number(cfg.lockSecureR ?? 0.3);
@@ -1480,6 +1503,12 @@ function monitorAccountPositions(acc) {
       pos.lockStatus = "CLOSING";
       pos.floatingUsd = Number(floatingUsd.toFixed(2));
       pos.floatingR = Number(floatingR.toFixed(2));
+      stillOpen.push(pos);
+      continue;
+    }
+
+    if (quickCloseEnabled && quickCloseUsd > 0 && floatingUsd >= quickCloseUsd) {
+      changed = markPositionClosing(acc, pos, "WEB_QUICK_CLOSE_USD", currentPrice) || changed;
       stillOpen.push(pos);
       continue;
     }
@@ -1529,45 +1558,7 @@ function monitorAllAccountsPositions() {
   }
 }
 
-async function dispatchToExecutor(acc, pos) {
-  if (EXECUTION_MODE !== "metaapi") return null;
-
-  const prevAccountId = process.env.METAAPI_ACCOUNT_ID;
-  const prevLotSize = process.env.LOT_SIZE;
-  const prevSymbol = process.env.BROKER_SYMBOL;
-
-  const envSpecificAccountId =
-    acc.env === "real"
-      ? process.env.METAAPI_ACCOUNT_ID_REAL || process.env.METAAPI_ACCOUNT_ID
-      : process.env.METAAPI_ACCOUNT_ID_DEMO || process.env.METAAPI_ACCOUNT_ID;
-
-  if (envSpecificAccountId) process.env.METAAPI_ACCOUNT_ID = envSpecificAccountId;
-  process.env.LOT_SIZE = String(pos.lot);
-  process.env.BROKER_SYMBOL = XAU_SPEC.brokerSymbol;
-
-  try {
-    const exec = makeExecutor("metaapi");
-    return await exec.open({
-      id: pos.id,
-      env: acc.env,
-      lot: pos.lot,
-      pair: FOCUSED_SYMBOL,
-      side: pos.side,
-      entry: pos.entry,
-      sl: pos.slCurrent,
-      tp1: pos.tp,
-    });
-  } finally {
-    if (prevAccountId !== undefined) process.env.METAAPI_ACCOUNT_ID = prevAccountId;
-    else delete process.env.METAAPI_ACCOUNT_ID;
-    if (prevLotSize !== undefined) process.env.LOT_SIZE = prevLotSize;
-    else delete process.env.LOT_SIZE;
-    if (prevSymbol !== undefined) process.env.BROKER_SYMBOL = prevSymbol;
-    else delete process.env.BROKER_SYMBOL;
-  }
-}
-
-async function openSignalPositions(env, side, scoreOverride = null, customEntries = null, sourceMode = "MANUAL") {
+async function openSignalPositions(env, side, scoreOverride = null, customEntries = null, sourceMode = "WEB_SIGNAL") {
   const acc = getAccount(env);
   const spec = XAU_SPEC;
   const evalObj = getSymbolEval();
@@ -1611,12 +1602,17 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
 
   const entriesCount = Math.min(
     availableSlots,
-    Math.max(1, Number(customEntries ?? 1))
+    Math.max(1, Number(customEntries ?? cfg.entriesPerSignal ?? 1))
   );
   const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? spec.defaultSlPips));
   const tpPips = Number((slPips * Number(cfg.rrTarget || 1.5)).toFixed(1));
   const lot = computeLot(acc, slPips);
   const score = Number(scoreOverride ?? evalObj.score ?? 75);
+
+  const slDist = slPips / spec.pipsPerPoint;
+  const tpDist = tpPips / spec.pipsPerPoint;
+  const estSlPrice = Number((side === "BUY" ? entryPrice - slDist : entryPrice + slDist).toFixed(2));
+  const estTpPrice = Number((side === "BUY" ? entryPrice + tpDist : entryPrice - tpDist).toFixed(2));
 
   const created = [];
   for (let i = 1; i <= entriesCount; i++) {
@@ -1629,19 +1625,48 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
       lot,
       slPips,
       tpPips,
+      slPrice: estSlPrice,
+      tpPrice: estTpPrice,
+      score,
+      source: sourceMode,
       orderId,
     });
-    created.push({ id: orderId, side, lot, slPips, tpPips });
+
+    acc.openPositions.push({
+      id: orderId,
+      ticket: null,
+      mt5Ticket: null,
+      env: acc.env,
+      pair: FOCUSED_SYMBOL,
+      leg: `Web #${i}`,
+      timeframe: LOCKED_TF,
+      side,
+      lot,
+      entry: Number(entryPrice.toFixed(2)),
+      slCurrent: estSlPrice,
+      tp: estTpPrice,
+      slPips,
+      tpPips,
+      score,
+      floatingUsd: 0,
+      floatingR: 0,
+      status: "PENDING_MT5",
+      lockStatus: "QUEUED",
+      source: sourceMode,
+      openedAt: new Date().toISOString(),
+    });
+
+    created.push({ id: orderId, side, lot, slPips, tpPips, slPrice: estSlPrice, tpPrice: estTpPrice });
   }
 
   saveStateToDisk(true);
   broadcastStateToClients(acc.env, true);
-  writeVpsLog("INFO", "OPEN_CMD", `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Mengantrekan ${created.length} perintah OPEN ${side} ke MT5 (${sourceMode})`, {
-    lot,
-    slPips,
-    tpPips,
-    score,
-  });
+  writeVpsLog(
+    "INFO",
+    "OPEN_CMD",
+    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Sinyal ${side} dikirim ke antrean MT5 (${sourceMode})`,
+    { lot, slPips, tpPips, slPrice: estSlPrice, tpPrice: estTpPrice, score }
+  );
   return { ok: true, opened: created.length, positions: created };
 }
 
@@ -1692,6 +1717,10 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE") {
   if (GEMINI_API_KEY && SERVER_AUTO_OPEN) {
     for (const envName of ["demo", "real"]) {
       triggerGeminiEvaluationIfNeeded(envName, bars, cleanPrice, localEval);
+    }
+  } else if (SERVER_AUTO_OPEN) {
+    for (const envName of ["demo", "real"]) {
+      triggerWebAutoSignalIfNeeded(envName, evalM5);
     }
   }
 

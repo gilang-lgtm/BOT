@@ -22,8 +22,10 @@ const FOCUSED_SYMBOL = "XAU/USD";
 
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || "").trim();
 const GEMINI_MODEL = String(process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
+const GEMINI_FALLBACK_MODEL = String(process.env.GEMINI_FALLBACK_MODEL || "").trim();
 const GEMINI_EVAL_COOLDOWN_MS = Math.max(5000, Number(process.env.GEMINI_EVAL_COOLDOWN_MS || 30000));
 const GEMINI_TIMEOUT_MS = Math.max(2000, Number(process.env.GEMINI_TIMEOUT_MS || 8000));
+const GEMINI_BACKOFF_MS = Math.max(15000, Number(process.env.GEMINI_BACKOFF_MS || 60000));
 
 function resolveStateFilePath() {
   if (process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
@@ -314,6 +316,7 @@ let pendingMt5Commands = { demo: [], real: [] };
 
 let lastGeminiCallAt = 0;
 let geminiInFlight = false;
+let geminiBackoffUntil = 0;
 
 let lastDiskSaveAt = 0;
 let diskSaveTimer = null;
@@ -826,42 +829,22 @@ function evaluateM5ScalpSetup(bars, currentPrice) {
   };
 }
 
-async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
-  if (!GEMINI_API_KEY || typeof globalThis.fetch !== "function") {
-    return localEval;
-  }
+function parseGeminiResponseJson(data) {
+  const rawJsonText =
+    data?.candidates?.[0]?.content?.parts?.[0]?.text ||
+    data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") ||
+    "";
+  if (!rawJsonText.trim()) return null;
+  return JSON.parse(rawJsonText);
+}
 
-  const recentBars = (Array.isArray(bars) ? bars : []).slice(-12).map((b) => ({
-    t: b.time,
-    o: Number(b.open),
-    h: Number(b.high),
-    l: Number(b.low),
-    c: Number(b.close),
-  }));
-
-  const promptPayload = {
-    symbol: FOCUSED_SYMBOL,
-    timeframe: LOCKED_TF,
-    currentPrice: Number(Number(currentPrice).toFixed(2)),
-    spreadPips: Number(Number(spreadPips || XAU_SPEC.defaultSpreadPips).toFixed(2)),
-    minScoreToTrade: MIN_AI_SCORE,
-    indicators: {
-      ema9: localEval.ema9,
-      ema21: localEval.ema21,
-      swingHigh: localEval.swingHigh,
-      swingLow: localEval.swingLow,
-      localSide: localEval.side,
-      localScore: localEval.score,
-    },
-    recentM5Bars: recentBars,
-  };
-
+async function requestGeminiModel(modelName, promptPayload) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
 
   try {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      GEMINI_MODEL
+      modelName
     )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
 
     const res = await fetch(endpoint, {
@@ -904,26 +887,76 @@ async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
       }),
     });
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      writeVpsLog("WARN", "GEMINI_AI", `HTTP ${res.status} dari Gemini API, pakai evaluasi lokal`, {
+    const errText = !res.ok ? await res.text().catch(() => "") : "";
+    return { ok: res.ok, status: res.status, errText, data: res.ok ? await res.json() : null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
+  if (!GEMINI_API_KEY || typeof globalThis.fetch !== "function") {
+    return localEval;
+  }
+  if (Date.now() < geminiBackoffUntil) {
+    return localEval;
+  }
+
+  const recentBars = (Array.isArray(bars) ? bars : []).slice(-12).map((b) => ({
+    t: b.time,
+    o: Number(b.open),
+    h: Number(b.high),
+    l: Number(b.low),
+    c: Number(b.close),
+  }));
+
+  const promptPayload = {
+    symbol: FOCUSED_SYMBOL,
+    timeframe: LOCKED_TF,
+    currentPrice: Number(Number(currentPrice).toFixed(2)),
+    spreadPips: Number(Number(spreadPips || XAU_SPEC.defaultSpreadPips).toFixed(2)),
+    minScoreToTrade: MIN_AI_SCORE,
+    indicators: {
+      ema9: localEval.ema9,
+      ema21: localEval.ema21,
+      swingHigh: localEval.swingHigh,
+      swingLow: localEval.swingLow,
+      localSide: localEval.side,
+      localScore: localEval.score,
+    },
+    recentM5Bars: recentBars,
+  };
+
+  try {
+    let resp = await requestGeminiModel(GEMINI_MODEL, promptPayload);
+
+    if (!resp.ok && (resp.status === 503 || resp.status === 429)) {
+      await new Promise((r) => setTimeout(r, 700));
+      resp = await requestGeminiModel(GEMINI_MODEL, promptPayload);
+    }
+
+    if (!resp.ok && GEMINI_FALLBACK_MODEL && GEMINI_FALLBACK_MODEL !== GEMINI_MODEL) {
+      resp = await requestGeminiModel(GEMINI_FALLBACK_MODEL, promptPayload);
+    }
+
+    if (!resp.ok) {
+      if (resp.status === 503 || resp.status === 429) {
+        geminiBackoffUntil = Date.now() + GEMINI_BACKOFF_MS;
+      }
+      writeVpsLog("WARN", "GEMINI_AI", `HTTP ${resp.status} dari Gemini API, pakai evaluasi lokal`, {
         model: GEMINI_MODEL,
-        detail: errText.slice(0, 180),
+        backoffSec: resp.status === 503 || resp.status === 429 ? Math.round(GEMINI_BACKOFF_MS / 1000) : 0,
+        detail: String(resp.errText || "").slice(0, 180),
       });
       return localEval;
     }
 
-    const data = await res.json();
-    const rawJsonText =
-      data?.candidates?.[0]?.content?.parts?.[0]?.text ||
-      data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") ||
-      "";
-
-    if (!rawJsonText.trim()) {
+    geminiBackoffUntil = 0;
+    const parsed = parseGeminiResponseJson(resp.data);
+    if (!parsed) {
       return localEval;
     }
 
-    const parsed = JSON.parse(rawJsonText);
     const aiAction = String(parsed.action || "SKIP").toUpperCase();
     const cleanScore = Math.min(96, Math.max(0, Number(parsed.score ?? localEval.score ?? 50)));
     const side = aiAction === "SELL" ? "SELL" : "BUY";
@@ -948,13 +981,12 @@ async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
   } catch (err) {
     writeVpsLog("WARN", "GEMINI_AI", `Gagal memanggil Gemini API (${err.message}), pakai evaluasi lokal`);
     return localEval;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
 function triggerGeminiEvaluationIfNeeded(envName, bars, cleanPrice, localEval) {
   if (!GEMINI_API_KEY) return;
+  if (Date.now() < geminiBackoffUntil) return;
   if (geminiInFlight) return;
   if (Date.now() - lastGeminiCallAt < GEMINI_EVAL_COOLDOWN_MS) return;
   if (localEval.score < MIN_AI_SCORE - 8) return;

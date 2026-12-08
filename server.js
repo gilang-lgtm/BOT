@@ -98,6 +98,14 @@ const XAU_SPEC = {
   simStep: 0.08,
 };
 
+function parseLooseNumber(val, fallback = null) {
+  if (val === undefined || val === null || val === "") return fallback;
+  if (typeof val === "number") return Number.isFinite(val) ? val : fallback;
+  const cleaned = String(val).trim().replace(",", ".");
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : fallback;
+}
+
 function normalizeEnv(rawEnv) {
   const val = String(rawEnv || "").trim().toLowerCase();
   return val === "real" ? "real" : "demo";
@@ -194,6 +202,8 @@ const DEFAULT_RISK_CONFIG = {
   quickCloseEnabled: true,
   quickClosePips: 5.0,
   quickCloseUsd: 0.1,
+  minTpPips: 0,
+  tpPipsDefault: 0,
   slPipsDefault: 10.0,
   maxLossUsdPerPos: 1.5,
   rrTarget: 1.5,
@@ -207,6 +217,52 @@ const DEFAULT_RISK_CONFIG = {
   lockTriggerR: 0.6,
   lockSecureR: 0.3,
 };
+
+function sanitizeRiskConfig(raw = {}) {
+  const merged = { ...DEFAULT_RISK_CONFIG, ...(raw && typeof raw === "object" ? raw : {}) };
+  const numericKeys = [
+    "fixedLot",
+    "riskPercent",
+    "maxLot",
+    "entriesPerSignal",
+    "quickClosePips",
+    "quickCloseUsd",
+    "minTpPips",
+    "tpPipsDefault",
+    "slPipsDefault",
+    "maxLossUsdPerPos",
+    "rrTarget",
+    "slBufferAtr",
+    "maxDailyLossR",
+    "maxDailyLossPct",
+    "maxConsecLoss",
+    "maxOpenTrades",
+    "lockTriggerR",
+    "lockSecureR",
+  ];
+  for (const k of numericKeys) {
+    const parsed = parseLooseNumber(merged[k], DEFAULT_RISK_CONFIG[k]);
+    merged[k] = parsed;
+  }
+  return merged;
+}
+
+function resolveTargetTpPips(cfg, slPips) {
+  const minTpPips = Number(cfg.minTpPips ?? 0);
+  const tpPipsDefault = Number(cfg.tpPipsDefault ?? 0);
+  const quickClosePips = Number(cfg.quickClosePips ?? 0);
+
+  if (Number.isFinite(minTpPips) && minTpPips > 0) {
+    return Number(minTpPips.toFixed(1));
+  }
+  if (Number.isFinite(tpPipsDefault) && tpPipsDefault > 0) {
+    return Number(tpPipsDefault.toFixed(1));
+  }
+  if (Number.isFinite(quickClosePips) && quickClosePips > 0) {
+    return Number(quickClosePips.toFixed(1));
+  }
+  return Number((slPips * Number(cfg.rrTarget || 1.5)).toFixed(1));
+}
 
 function createDefaultAccountState(env = "demo", baseBalance = 10) {
   return {
@@ -345,7 +401,6 @@ function queueMt5Command(env, cmdObj) {
     pendingMt5Commands[targetEnv] = [];
   }
 
-  // Cegah antrean MODIFY_SL menumpuk untuk order/ticket yang sama sebelum dieksekusi EA
   if (String(cmdObj?.action || "").toUpperCase() === "MODIFY_SL") {
     pendingMt5Commands[targetEnv] = pendingMt5Commands[targetEnv].filter((c) => {
       if (String(c?.action || "").toUpperCase() !== "MODIFY_SL") return true;
@@ -386,7 +441,7 @@ function getAccount(env) {
   acc.timeframe = LOCKED_TF;
   acc.syncBalanceFromBroker = acc.syncBalanceFromBroker !== false;
   acc.usdPerPointPerLot = Number(acc.usdPerPointPerLot || XAU_SPEC.usdPerPointPerLot);
-  acc.riskConfig = { ...DEFAULT_RISK_CONFIG, ...(acc.riskConfig || {}) };
+  acc.riskConfig = sanitizeRiskConfig(acc.riskConfig);
   if (!acc.balanceAnchor || typeof acc.balanceAnchor !== "object") {
     acc.balanceAnchor = {
       date: null,
@@ -512,13 +567,11 @@ function getSymbolEval() {
 }
 
 function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
-  const numBal = Number(incomingBalance);
+  const numBal = parseLooseNumber(incomingBalance, NaN);
   if (!Number.isFinite(numBal) || numBal < 0) return;
 
-  const numEq =
-    incomingEquity !== null && incomingEquity !== undefined && Number.isFinite(Number(incomingEquity))
-      ? Number(incomingEquity)
-      : numBal;
+  const parsedEq = parseLooseNumber(incomingEquity, numBal);
+  const numEq = Number.isFinite(parsedEq) ? parsedEq : numBal;
 
   const roundedBal = Number(numBal.toFixed(2));
   const roundedEq = Number(numEq.toFixed(2));
@@ -1254,7 +1307,7 @@ function recordMt5OpenedPosition(acc, body = {}) {
       ? Number(body.tpPips)
       : tp > 0
         ? Number((Math.abs(tp - entry) * XAU_SPEC.pipsPerPoint).toFixed(1))
-        : Number((slPips * Number(acc.riskConfig?.rrTarget || 1.5)).toFixed(1));
+        : resolveTargetTpPips(acc.riskConfig || {}, slPips);
 
   const pos = {
     id: posId,
@@ -1332,7 +1385,7 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
     entry: Number(pos.entry),
     closePrice: Number(closePrice.toFixed(2)),
     slPips,
-    tpPips: Number(pos.tpPips || 15),
+    tpPips: Number(pos.tpPips || resolveTargetTpPips(acc.riskConfig || {}, slPips)),
     pips: Number(pips.toFixed(1)),
     score: Number(pos.score || getSymbolEval().score || 75),
     r: realizedR,
@@ -1442,6 +1495,7 @@ function finalizeClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}) {
     );
     if (alreadyInJournal) return null;
 
+    const fallbackSl = Number(confirmPayload.slPips || acc.riskConfig?.slPipsDefault || XAU_SPEC.defaultSlPips);
     const syntheticPos = {
       id: syntheticId,
       ticket: ticketNum > 0 ? ticketNum : null,
@@ -1452,8 +1506,8 @@ function finalizeClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}) {
       side: String(confirmPayload.side || "BUY").toUpperCase(),
       lot: Number(confirmPayload.lot || acc.riskConfig?.fixedLot || 0.01),
       entry: Number(confirmPayload.openPrice ?? actualClosePrice),
-      slPips: Number(confirmPayload.slPips || acc.riskConfig?.slPipsDefault || XAU_SPEC.defaultSlPips),
-      tpPips: Number(confirmPayload.tpPips || 15),
+      slPips: fallbackSl,
+      tpPips: Number(confirmPayload.tpPips || resolveTargetTpPips(acc.riskConfig || {}, fallbackSl)),
       score: Number(confirmPayload.score || getSymbolEval().score || 75),
     };
 
@@ -1585,7 +1639,7 @@ function syncMt5LivePositions(acc, body = {}) {
 function monitorAccountPositions(acc) {
   const spec = XAU_SPEC;
   const currentPrice = getCurrentPrice();
-  const cfg = acc.riskConfig || {};
+  const cfg = sanitizeRiskConfig(acc.riskConfig);
   const maxLossUsdPerPos = Number(cfg.maxLossUsdPerPos ?? 0);
   const quickCloseEnabled = Boolean(cfg.quickCloseEnabled);
   const quickCloseUsd = Number(cfg.quickCloseUsd ?? 0);
@@ -1639,7 +1693,6 @@ function monitorAccountPositions(acc) {
       continue;
     }
 
-    // PROFITLOCK: saat floatingR menyentuh pemicu (+R), geser SL ke area kunci (+R) dan kirim MODIFY_SL ke EA MT5
     if (lockEnabled && floatingR >= lockTriggerR) {
       const lockOffsetPoints = (lockSecureR * slPips) / spec.pipsPerPoint;
       const rawNewSl = pos.side === "BUY" ? entry + lockOffsetPoints : entry - lockOffsetPoints;
@@ -1747,7 +1800,7 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
     return { ok: false, blocked: true, reason: guard.reason };
   }
 
-  const cfg = acc.riskConfig;
+  const cfg = sanitizeRiskConfig(acc.riskConfig);
   const maxOpen = Number(cfg.maxOpenTrades || 10);
   const availableSlots = Math.max(0, maxOpen - acc.openPositions.length);
   if (availableSlots <= 0) {
@@ -1759,7 +1812,7 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
     Math.max(1, Number(customEntries ?? cfg.entriesPerSignal ?? 1))
   );
   const slPips = Math.max(0.5, Number(cfg.slPipsDefault ?? spec.defaultSlPips));
-  const tpPips = Number((slPips * Number(cfg.rrTarget || 1.5)).toFixed(1));
+  const tpPips = resolveTargetTpPips(cfg, slPips);
   const lot = computeLot(acc, slPips);
   const score = Number(scoreOverride ?? evalObj.score ?? 75);
 
@@ -2260,8 +2313,8 @@ const server = http.createServer(async (req, res) => {
         acc.syncBalanceFromBroker = body.syncBalanceFromBroker;
         acc.brokerAccount.syncBalanceFromBroker = body.syncBalanceFromBroker;
       }
-      if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
-        applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
+      if (body.balance !== undefined && parseLooseNumber(body.balance, NaN) >= 0) {
+        applyBrokerBalanceSync(acc, body.balance, body.equity);
       }
 
       saveStateToDisk(true);
@@ -2308,8 +2361,17 @@ const server = http.createServer(async (req, res) => {
       state.activeEnv = targetEnv;
       const acc = getAccount(targetEnv);
 
-      if (body.riskConfig) {
-        acc.riskConfig = { ...acc.riskConfig, ...body.riskConfig };
+      const topLevelRiskHints = {};
+      for (const hintKey of ["minTpPips", "tpPipsDefault", "quickClosePips", "quickCloseUsd", "slPipsDefault", "rrTarget"]) {
+        if (body[hintKey] !== undefined) topLevelRiskHints[hintKey] = body[hintKey];
+      }
+
+      if (body.riskConfig || Object.keys(topLevelRiskHints).length > 0) {
+        acc.riskConfig = sanitizeRiskConfig({
+          ...(acc.riskConfig || {}),
+          ...(body.riskConfig || {}),
+          ...topLevelRiskHints,
+        });
       }
       if (body.sessionConfig) {
         state.sessionConfig = { ...state.sessionConfig, ...body.sessionConfig };
@@ -2321,8 +2383,8 @@ const server = http.createServer(async (req, res) => {
         acc.syncBalanceFromBroker = body.syncBalanceFromBroker;
         acc.brokerAccount.syncBalanceFromBroker = body.syncBalanceFromBroker;
       }
-      if (body.initialBalance !== undefined && !Number.isNaN(Number(body.initialBalance))) {
-        const nextInit = Math.max(0, Number(body.initialBalance));
+      if (body.initialBalance !== undefined && parseLooseNumber(body.initialBalance, NaN) >= 0) {
+        const nextInit = Math.max(0, parseLooseNumber(body.initialBalance, acc.initialBalance));
         acc.initialBalance = nextInit;
         if (acc.syncBalanceFromBroker === false || body.rebaseBalanceToInitial) {
           const totalClosedUsd = (acc.journal || [])
@@ -2337,8 +2399,8 @@ const server = http.createServer(async (req, res) => {
           };
         }
       }
-      if (body.currentSpreadPips !== undefined && !Number.isNaN(Number(body.currentSpreadPips))) {
-        const sp = Number(body.currentSpreadPips);
+      if (body.currentSpreadPips !== undefined && parseLooseNumber(body.currentSpreadPips, NaN) >= 0) {
+        const sp = parseLooseNumber(body.currentSpreadPips, XAU_SPEC.defaultSpreadPips);
         acc.currentSpreadPips = sp;
         acc.spreadBySymbol = { [FOCUSED_SYMBOL]: sp };
       }
@@ -2349,6 +2411,7 @@ const server = http.createServer(async (req, res) => {
         initialBalance: acc.initialBalance,
         balance: acc.balance,
         tpUsd: acc.riskConfig.quickCloseUsd,
+        tpPips: resolveTargetTpPips(acc.riskConfig, acc.riskConfig.slPipsDefault),
         slPips: acc.riskConfig.slPipsDefault,
         profitLockEnabled: acc.riskConfig.profitLockEnabled,
         lockTriggerR: acc.riskConfig.lockTriggerR,
@@ -2448,9 +2511,10 @@ const server = http.createServer(async (req, res) => {
       const targetEnv = resolveRequestEnv(req, parsedUrl, body);
       const acc = getAccount(targetEnv);
       const keepHistory = body.keepHistory !== false;
+      const parsedTargetBalance = parseLooseNumber(body.setBalance, NaN);
       const targetBalance =
-        body.setBalance !== undefined && !Number.isNaN(Number(body.setBalance))
-          ? Math.max(0, Number(body.setBalance))
+        Number.isFinite(parsedTargetBalance) && parsedTargetBalance >= 0
+          ? Math.max(0, parsedTargetBalance)
           : Number(acc.initialBalance || 10);
 
       if (keepHistory && Array.isArray(acc.journal) && acc.journal.length > 0) {

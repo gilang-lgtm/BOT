@@ -20,6 +20,11 @@ const LOCKED_TF = "M5";
 let barsAreReal = false; // true setelah EA mengirim candle asli dari MT5
 const FOCUSED_SYMBOL = "XAU/USD";
 
+const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || "").trim();
+const GEMINI_MODEL = String(process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
+const GEMINI_EVAL_COOLDOWN_MS = Math.max(5000, Number(process.env.GEMINI_EVAL_COOLDOWN_MS || 30000));
+const GEMINI_TIMEOUT_MS = Math.max(2000, Number(process.env.GEMINI_TIMEOUT_MS || 8000));
+
 function resolveStateFilePath() {
   if (process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
     return String(process.env.STATE_FILE_PATH).trim();
@@ -246,15 +251,16 @@ function createDefaultEvaluation(priceOverride = null) {
     timeframe: LOCKED_TF,
     score: 65,
     decision: "VALID",
-    setupType: "M5 CANDLE + STRUCTURE",
+    setupType: "M5 GEMINI + STRUCTURE",
     side: "BUY",
     price: p,
     trend: "M5 Bullish",
     sweep: "Candle Verified",
+    engine: GEMINI_API_KEY ? `GEMINI (${GEMINI_MODEL})` : "LOCAL_HEURISTIC",
     reasons: [
       `+ Analisa detail candle & struktur M5 (${FOCUSED_SYMBOL})`,
       `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
-      "+ Fokus penuh XAU/USD (MT5 Bridge & Feed Aktif)",
+      `+ Engine evaluasi: ${GEMINI_API_KEY ? GEMINI_MODEL : "Lokal (set GEMINI_API_KEY untuk Gemini)"}`,
     ],
   };
 }
@@ -305,6 +311,9 @@ let lastExternalLiveAt = 0;
 let lastWsTickAt = 0;
 let liveFeedSource = "SIMULATION";
 let pendingMt5Commands = { demo: [], real: [] };
+
+let lastGeminiCallAt = 0;
+let geminiInFlight = false;
 
 let lastDiskSaveAt = 0;
 let diskSaveTimer = null;
@@ -808,8 +817,183 @@ function evaluateM5ScalpSetup(bars, currentPrice) {
     price: Number(price.toFixed(2)),
     trend: side === "SELL" ? "M5 Bearish" : "M5 Bullish",
     sweep: nearSwingLow ? "Near Swing Low" : nearSwingHigh ? "Near Swing High" : "Candle Verified",
+    engine: "LOCAL_HEURISTIC",
+    ema9: Number(ema9.toFixed(2)),
+    ema21: Number(ema21.toFixed(2)),
+    swingHigh: Number(swingHigh.toFixed(2)),
+    swingLow: Number(swingLow.toFixed(2)),
     reasons: reasons.slice(0, 4),
   };
+}
+
+async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
+  if (!GEMINI_API_KEY || typeof globalThis.fetch !== "function") {
+    return localEval;
+  }
+
+  const recentBars = (Array.isArray(bars) ? bars : []).slice(-12).map((b) => ({
+    t: b.time,
+    o: Number(b.open),
+    h: Number(b.high),
+    l: Number(b.low),
+    c: Number(b.close),
+  }));
+
+  const promptPayload = {
+    symbol: FOCUSED_SYMBOL,
+    timeframe: LOCKED_TF,
+    currentPrice: Number(Number(currentPrice).toFixed(2)),
+    spreadPips: Number(Number(spreadPips || XAU_SPEC.defaultSpreadPips).toFixed(2)),
+    minScoreToTrade: MIN_AI_SCORE,
+    indicators: {
+      ema9: localEval.ema9,
+      ema21: localEval.ema21,
+      swingHigh: localEval.swingHigh,
+      swingLow: localEval.swingLow,
+      localSide: localEval.side,
+      localScore: localEval.score,
+    },
+    recentM5Bars: recentBars,
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+
+  try {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      GEMINI_MODEL
+    )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [
+            {
+              text:
+                "Kamu adalah analis scalping XAU/USD timeframe M5 untuk trading cepat/tipis. " +
+                "Evaluasi struktur candle M5, EMA9/EMA21, jarak ke swing high/low, dan spread. " +
+                "Jika kondisi tidak jelas atau rawan whipsaw, pilih action 'SKIP' dengan score rendah. " +
+                "Jawab HANYA JSON valid sesuai skema.",
+            },
+          ],
+        },
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: JSON.stringify(promptPayload) }],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.15,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              action: { type: "STRING", enum: ["BUY", "SELL", "SKIP"] },
+              score: { type: "INTEGER" },
+              trend: { type: "STRING" },
+              setupType: { type: "STRING" },
+              reasons: { type: "ARRAY", items: { type: "STRING" } },
+            },
+            required: ["action", "score", "trend", "setupType", "reasons"],
+          },
+        },
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      writeVpsLog("WARN", "GEMINI_AI", `HTTP ${res.status} dari Gemini API, pakai evaluasi lokal`, {
+        model: GEMINI_MODEL,
+        detail: errText.slice(0, 180),
+      });
+      return localEval;
+    }
+
+    const data = await res.json();
+    const rawJsonText =
+      data?.candidates?.[0]?.content?.parts?.[0]?.text ||
+      data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") ||
+      "";
+
+    if (!rawJsonText.trim()) {
+      return localEval;
+    }
+
+    const parsed = JSON.parse(rawJsonText);
+    const aiAction = String(parsed.action || "SKIP").toUpperCase();
+    const cleanScore = Math.min(96, Math.max(0, Number(parsed.score ?? localEval.score ?? 50)));
+    const side = aiAction === "SELL" ? "SELL" : "BUY";
+    const decision = aiAction !== "SKIP" && cleanScore >= MIN_AI_SCORE ? "VALID" : "SKIP";
+    const reasonsList = Array.isArray(parsed.reasons) && parsed.reasons.length > 0
+      ? parsed.reasons.slice(0, 4).map((r) => String(r))
+      : localEval.reasons;
+
+    return {
+      ...localEval,
+      symbol: FOCUSED_SYMBOL,
+      timeframe: LOCKED_TF,
+      score: cleanScore,
+      decision,
+      setupType: String(parsed.setupType || `GEMINI ${GEMINI_MODEL}`),
+      side,
+      price: Number(Number(currentPrice).toFixed(2)),
+      trend: String(parsed.trend || localEval.trend),
+      engine: `GEMINI (${GEMINI_MODEL})`,
+      reasons: reasonsList,
+    };
+  } catch (err) {
+    writeVpsLog("WARN", "GEMINI_AI", `Gagal memanggil Gemini API (${err.message}), pakai evaluasi lokal`);
+    return localEval;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function triggerGeminiEvaluationIfNeeded(envName, bars, cleanPrice, localEval) {
+  if (!GEMINI_API_KEY) return;
+  if (geminiInFlight) return;
+  if (Date.now() - lastGeminiCallAt < GEMINI_EVAL_COOLDOWN_MS) return;
+  if (localEval.score < MIN_AI_SCORE - 8) return;
+
+  const acc = getAccount(envName);
+  if (!acc.isAutoExec || acc.isPaused || acc.openPositions.length > 0) return;
+
+  geminiInFlight = true;
+  lastGeminiCallAt = Date.now();
+
+  evaluateWithGemini(bars, cleanPrice, localEval, acc.currentSpreadPips)
+    .then(async (aiEval) => {
+      state.aiEvaluation = aiEval;
+      state.evalBySymbol = { [FOCUSED_SYMBOL]: aiEval };
+      broadcastStateToClients(state.activeEnv, false);
+
+      const targetAcc = getAccount(envName);
+      const mt5SymRecent = Date.now() - lastMt5SymbolTickAt < 10000;
+      const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
+
+      if (
+        (!mt5SymRecent || mt5Recent) &&
+        targetAcc.isAutoExec &&
+        !targetAcc.isPaused &&
+        targetAcc.openPositions.length === 0 &&
+        Date.now() - Number(targetAcc.lastAutoSignalAt || 0) >= 45000 &&
+        aiEval.decision === "VALID" &&
+        aiEval.score >= MIN_AI_SCORE
+      ) {
+        const guard = checkGuards(targetAcc);
+        if (!guard.blocked) {
+          targetAcc.lastAutoSignalAt = Date.now();
+          await openSignalPositions(envName, aiEval.side, aiEval.score, null, "GEMINI_M5");
+        }
+      }
+    })
+    .finally(() => {
+      geminiInFlight = false;
+    });
 }
 
 function calcFloatingMetrics(acc, pos, currentPrice) {
@@ -1408,7 +1592,13 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE") {
     lastBar.low = Number(Math.min(lastBar.low, cleanPrice).toFixed(2));
   }
 
-  const evalM5 = evaluateM5ScalpSetup(bars, cleanPrice);
+  const localEval = evaluateM5ScalpSetup(bars, cleanPrice);
+  const currentStoredEval = getSymbolEval();
+  const evalM5 =
+    GEMINI_API_KEY && currentStoredEval?.engine?.startsWith("GEMINI")
+      ? { ...currentStoredEval, price: cleanPrice }
+      : localEval;
+
   state.aiEvaluation = evalM5;
   state.evalBySymbol = { [FOCUSED_SYMBOL]: evalM5 };
 
@@ -1416,7 +1606,10 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE") {
     const acc = getAccount(envName);
     const mt5SymRecent = Date.now() - lastMt5SymbolTickAt < 10000;
     const mt5Recent = Date.now() - (lastMt5HeartbeatAt[envName] || 0) < 10000;
-    if (
+
+    if (GEMINI_API_KEY) {
+      triggerGeminiEvaluationIfNeeded(envName, bars, cleanPrice, localEval);
+    } else if (
       (!mt5SymRecent || mt5Recent) &&
       acc.isAutoExec &&
       !acc.isPaused &&
@@ -1594,6 +1787,7 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
     price: currentPrice,
     prices: { [FOCUSED_SYMBOL]: currentPrice },
     executionMode: EXECUTION_MODE,
+    aiEngine: GEMINI_API_KEY ? `GEMINI (${GEMINI_MODEL})` : "LOCAL_HEURISTIC",
     isAutoExec: acc.isAutoExec,
     isPaused: acc.isPaused,
     syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
@@ -2215,6 +2409,7 @@ writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
   wsPath: "/ws",
   stateFile: STATE_FILE_PATH,
   executionMode: EXECUTION_MODE,
+  aiEngine: GEMINI_API_KEY ? `GEMINI (${GEMINI_MODEL})` : "LOCAL_HEURISTIC",
   feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
   minAiScore: MIN_AI_SCORE,
   logFile: LOG_FILE_PATH,

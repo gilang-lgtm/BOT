@@ -2076,4 +2076,205 @@ const server = http.createServer(async (req, res) => {
         r: Number(t.r || 0),
         profitUsd: Number(t.profitUsd ?? 0),
         date: t.date || getTodayIsoWib(),
-        time: t.time
+        time: t.time || getNowTimeWib(),
+        archived: false,
+      }));
+
+      acc.journal = replaceExisting ? normalized : [...normalized, ...acc.journal];
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      writeVpsLog("INFO", "IMPORT_BT", `[${targetEnv.toUpperCase()}] Mengimpor ${normalized.length} data backtest XAU/USD`, { replaceExisting });
+      return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(targetEnv, "5") });
+    }
+
+    if (req.method === "POST" && (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick")) {
+      const body = await readJsonBody(req);
+
+      if (MT5_BRIDGE_TOKEN) {
+        const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
+        if (incomingToken !== MT5_BRIDGE_TOKEN) {
+          return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
+        }
+      }
+
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      lastMt5HeartbeatAt[targetEnv] = Date.now();
+      lastMt5SymbolTickAt = Date.now();
+
+      const confirmedClosed = processMt5CloseConfirmations(acc, body);
+
+      if (body.spreadPips !== undefined && !Number.isNaN(Number(body.spreadPips))) {
+        const sp = Number(body.spreadPips);
+        acc.currentSpreadPips = sp;
+        acc.spreadBySymbol = { [FOCUSED_SYMBOL]: sp };
+      }
+      if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
+        applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
+      }
+      if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
+        const feedLabel = String(body.source || "MT5_XAU_LIVE").trim();
+        applyIncomingPrice(Number(body.price), feedLabel);
+      } else {
+        monitorAllAccountsPositions();
+        if (confirmedClosed) {
+          saveStateToDisk(true);
+        }
+        broadcastStateToClients(targetEnv, confirmedClosed);
+      }
+
+      const queuedCommands = Array.isArray(pendingMt5Commands[targetEnv]) ? [...pendingMt5Commands[targetEnv]] : [];
+      pendingMt5Commands[targetEnv] = [];
+
+      return sendJson(res, 200, {
+        ok: true,
+        symbol: FOCUSED_SYMBOL,
+        timeframe: LOCKED_TF,
+        broker: "exness",
+        env: targetEnv,
+        feedSource: liveFeedSource,
+        balance: acc.balance,
+        equity: acc.equity,
+        livePrice: getCurrentPrice(),
+        aiEvaluation: getSymbolEval(),
+        commands: queuedCommands,
+        needHistory: !barsAreReal,
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/mt5/close-confirm") {
+      const body = await readJsonBody(req);
+
+      if (MT5_BRIDGE_TOKEN) {
+        const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
+        if (incomingToken !== MT5_BRIDGE_TOKEN) {
+          return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
+        }
+      }
+
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      lastMt5HeartbeatAt[targetEnv] = Date.now();
+      lastMt5SymbolTickAt = Date.now();
+
+      const confirmedClosed = processMt5CloseConfirmations(acc, body);
+      if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
+        applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
+      }
+
+      saveStateToDisk(true);
+      broadcastStateToClients(targetEnv, true);
+      return sendJson(res, 200, {
+        ok: true,
+        confirmedClosed,
+        ...buildStateResponsePayload(targetEnv, "5"),
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/mt5/history") {
+      const body = await readJsonBody(req);
+
+      if (MT5_BRIDGE_TOKEN) {
+        const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
+        if (incomingToken !== MT5_BRIDGE_TOKEN) {
+          return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
+        }
+      }
+
+      const src = Array.isArray(body.bars) ? body.bars : [];
+      const clean = src
+        .map((b) => ({
+          time: Math.floor(Number(b.time)),
+          open: Number(Number(b.open).toFixed(2)),
+          high: Number(Number(b.high).toFixed(2)),
+          low: Number(Number(b.low).toFixed(2)),
+          close: Number(Number(b.close).toFixed(2)),
+        }))
+        .filter((b) => [b.time, b.open, b.high, b.low, b.close].every(Number.isFinite) && b.time > 0 && b.low > 10 && b.high >= b.low)
+        .sort((a, b) => a.time - b.time)
+        .slice(-200);
+
+      if (clean.length < 30) {
+        return sendJson(res, 400, { ok: false, message: "Candle terlalu sedikit atau tidak valid", received: src.length });
+      }
+
+      state.bars = clean;
+      state.barsBySymbol = { [FOCUSED_SYMBOL]: clean };
+      barsAreReal = true;
+      const lastClose = clean[clean.length - 1].close;
+      const evalM5 = evaluateM5ScalpSetup(clean, lastClose);
+      state.aiEvaluation = evalM5;
+      state.evalBySymbol = { [FOCUSED_SYMBOL]: evalM5 };
+      saveStateToDisk();
+      broadcastStateToClients(state.activeEnv, true);
+      writeVpsLog("INFO", "MT5_HISTORY", `Candle asli dari MT5 diterima: ${clean.length} bar M5`, { last: lastClose });
+      return sendJson(res, 200, { ok: true, count: clean.length });
+    }
+
+    return sendJson(res, 404, { ok: false, message: "Endpoint tidak ditemukan" });
+  } catch (err) {
+    writeVpsLog("ERROR", "HTTP_SERVER", err.message || "Internal Server Error", { path: pathname });
+    return sendJson(res, 500, { ok: false, message: err.message || "Internal Server Error" });
+  }
+});
+
+wss = new WebSocketServer({ server, path: "/ws" });
+wss.on("connection", (ws, req) => {
+  const reqUrl = new URL(req.url || "/ws", `http://${req.headers.host || "localhost"}`);
+  ws.clientEnv = normalizeEnv(reqUrl.searchParams.get("env") || state.activeEnv || "demo");
+  ws.clientDate = reqUrl.searchParams.get("date") || "ALL";
+
+  sendWsPayloadToClient(ws, ws.clientEnv, { date: ws.clientDate });
+
+  ws.on("message", (raw) => {
+    try {
+      const msg = JSON.parse(String(raw));
+      if (msg?.type === "ping") {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+        }
+      } else if (msg?.type === "subscribe") {
+        if (msg.env) ws.clientEnv = normalizeEnv(msg.env);
+        if (msg.date !== undefined) ws.clientDate = String(msg.date || "ALL");
+        sendWsPayloadToClient(ws, ws.clientEnv, { date: ws.clientDate });
+      }
+    } catch {}
+  });
+});
+
+loadStateFromDisk();
+writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
+  broker: "exness",
+  symbol: FOCUSED_SYMBOL,
+  timeframe: LOCKED_TF,
+  wsPath: "/ws",
+  stateFile: STATE_FILE_PATH,
+  executionMode: EXECUTION_MODE,
+  feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
+  minAiScore: MIN_AI_SCORE,
+  logFile: LOG_FILE_PATH,
+});
+
+if (LIVE_PRICE_API_KEY) {
+  connectRealtimePriceWebSocket();
+  fetchRealtimeRestBackup();
+  setInterval(fetchRealtimeRestBackup, LIVE_POLL_INTERVAL_MS);
+}
+setInterval(advanceMarketTick, 800);
+
+process.on("SIGTERM", () => {
+  isShuttingDown = true;
+  saveStateToDisk(true);
+  if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+  if (wsBroadcastTimer) clearTimeout(wsBroadcastTimer);
+  if (priceWs) {
+    try { priceWs.close(); } catch {}
+  }
+  if (wss) {
+    try { wss.close(); } catch {}
+  }
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT} (HTTP + WS /ws • ${FOCUSED_SYMBOL} ${LOCKED_TF})`);
+});

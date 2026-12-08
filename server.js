@@ -3,7 +3,6 @@ import fs from "fs";
 import path from "path";
 import { URL, fileURLToPath } from "url";
 import { WebSocketServer, WebSocket } from "ws";
-import { makeExecutor } from "./executor.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -345,6 +344,17 @@ function queueMt5Command(env, cmdObj) {
   if (!Array.isArray(pendingMt5Commands[targetEnv])) {
     pendingMt5Commands[targetEnv] = [];
   }
+
+  // Cegah antrean MODIFY_SL menumpuk untuk order/ticket yang sama sebelum dieksekusi EA
+  if (String(cmdObj?.action || "").toUpperCase() === "MODIFY_SL") {
+    pendingMt5Commands[targetEnv] = pendingMt5Commands[targetEnv].filter((c) => {
+      if (String(c?.action || "").toUpperCase() !== "MODIFY_SL") return true;
+      const sameOrder = cmdObj.orderId && c.orderId === cmdObj.orderId;
+      const sameTicket = cmdObj.ticket && Number(c.ticket) === Number(cmdObj.ticket);
+      return !(sameOrder || sameTicket);
+    });
+  }
+
   pendingMt5Commands[targetEnv].push({
     id: `cmd_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     createdAt: new Date().toISOString(),
@@ -1267,6 +1277,7 @@ function recordMt5OpenedPosition(acc, body = {}) {
     floatingR: 0,
     status: "OPEN",
     lockStatus: "ACTIVE",
+    lastLockedSl: null,
     source: String(body.source || "MT5_WEB_SIGNAL"),
     openedAt: new Date().toISOString(),
   };
@@ -1536,7 +1547,14 @@ function syncMt5LivePositions(acc, body = {}) {
         updated = true;
       }
       if (rawPos.sl !== undefined && !Number.isNaN(Number(rawPos.sl))) {
-        existing.slCurrent = Number(Number(rawPos.sl).toFixed(2));
+        const syncedSl = Number(Number(rawPos.sl).toFixed(2));
+        existing.slCurrent = syncedSl;
+        if (
+          (existing.side === "BUY" && syncedSl >= Number(existing.entry)) ||
+          (existing.side === "SELL" && syncedSl > 0 && syncedSl <= Number(existing.entry))
+        ) {
+          existing.lastLockedSl = syncedSl;
+        }
       }
       if (rawPos.tp !== undefined && !Number.isNaN(Number(rawPos.tp))) {
         existing.tp = Number(Number(rawPos.tp).toFixed(2));
@@ -1572,8 +1590,8 @@ function monitorAccountPositions(acc) {
   const quickCloseEnabled = Boolean(cfg.quickCloseEnabled);
   const quickCloseUsd = Number(cfg.quickCloseUsd ?? 0);
   const lockEnabled = Boolean(cfg.profitLockEnabled);
-  const lockTriggerR = Number(cfg.lockTriggerR ?? 0.6);
-  const lockSecureR = Number(cfg.lockSecureR ?? 0.3);
+  const lockTriggerR = Math.max(0.05, Number(cfg.lockTriggerR ?? 0.6));
+  const lockSecureR = Math.max(0.05, Number(cfg.lockSecureR ?? 0.3));
 
   let changed = false;
   const stillOpen = [];
@@ -1621,17 +1639,51 @@ function monitorAccountPositions(acc) {
       continue;
     }
 
-    if (lockEnabled && lockTriggerR > lockSecureR && floatingR >= lockTriggerR) {
+    // PROFITLOCK: saat floatingR menyentuh pemicu (+R), geser SL ke area kunci (+R) dan kirim MODIFY_SL ke EA MT5
+    if (lockEnabled && floatingR >= lockTriggerR) {
       const lockOffsetPoints = (lockSecureR * slPips) / spec.pipsPerPoint;
-      const newSl = pos.side === "BUY" ? entry + lockOffsetPoints : entry - lockOffsetPoints;
-      if (pos.side === "BUY" && newSl > Number(pos.slCurrent)) {
-        pos.slCurrent = Number(newSl.toFixed(2));
-        pos.lockStatus = `LOCKED +${lockSecureR}R`;
+      const rawNewSl = pos.side === "BUY" ? entry + lockOffsetPoints : entry - lockOffsetPoints;
+      const newSl = Number(rawNewSl.toFixed(2));
+      const curSl = Number(pos.slCurrent || 0);
+      const prevLocked = Number(pos.lastLockedSl || 0);
+
+      const improvesSl =
+        pos.side === "BUY"
+          ? newSl > curSl + 0.01 && newSl > prevLocked + 0.01
+          : (curSl === 0 || newSl < curSl - 0.01) && (prevLocked === 0 || newSl < prevLocked - 0.01);
+
+      if (improvesSl) {
+        const lockLabel = `LOCKED +${lockSecureR}R`;
+        pos.slCurrent = newSl;
+        pos.lastLockedSl = newSl;
+        pos.lockStatus = lockLabel;
         changed = true;
-      } else if (pos.side === "SELL" && newSl < Number(pos.slCurrent)) {
-        pos.slCurrent = Number(newSl.toFixed(2));
-        pos.lockStatus = `LOCKED +${lockSecureR}R`;
-        changed = true;
+
+        queueMt5Command(acc.env, {
+          action: "MODIFY_SL",
+          orderId: pos.id,
+          ticket: pos.ticket || pos.mt5Ticket || null,
+          side: pos.side,
+          symbol: FOCUSED_SYMBOL,
+          brokerSymbol: spec.brokerSymbol,
+          newSl,
+          tp: Number(pos.tp || 0),
+          lockStatus: lockLabel,
+        });
+
+        writeVpsLog(
+          "INFO",
+          "PROFIT_LOCK",
+          `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] ProfitLock terpicu (+${floatingR.toFixed(2)}R >= +${lockTriggerR}R), perintah MODIFY_SL dikirim ke MT5`,
+          {
+            id: pos.id,
+            ticket: pos.ticket || pos.mt5Ticket || null,
+            side: pos.side,
+            entry,
+            newSl,
+            lockStatus: lockLabel,
+          }
+        );
       }
     } else if (!pos.lockStatus) {
       pos.lockStatus = "ACTIVE";
@@ -1755,6 +1807,7 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
       floatingR: 0,
       status: "PENDING_MT5",
       lockStatus: "QUEUED",
+      lastLockedSl: null,
       source: sourceMode,
       openedAt: new Date().toISOString(),
     });
@@ -2297,6 +2350,9 @@ const server = http.createServer(async (req, res) => {
         balance: acc.balance,
         tpUsd: acc.riskConfig.quickCloseUsd,
         slPips: acc.riskConfig.slPipsDefault,
+        profitLockEnabled: acc.riskConfig.profitLockEnabled,
+        lockTriggerR: acc.riskConfig.lockTriggerR,
+        lockSecureR: acc.riskConfig.lockSecureR,
       });
       return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
@@ -2553,6 +2609,44 @@ const server = http.createServer(async (req, res) => {
         commands: queuedCommands,
         needHistory: !barsAreReal,
       });
+    }
+
+    if (req.method === "POST" && pathname === "/api/mt5/modify-confirm") {
+      const body = await readJsonBody(req);
+      if (!isBridgeTokenValid(req, body)) {
+        return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
+      }
+
+      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
+      const acc = getAccount(targetEnv);
+      lastMt5HeartbeatAt[targetEnv] = Date.now();
+      lastMt5SymbolTickAt = Date.now();
+
+      const ticketNum = Number(body.ticket || 0);
+      const orderId = String(body.orderId || "").trim();
+      const pos = acc.openPositions.find(
+        (p) =>
+          p &&
+          ((ticketNum > 0 && String(p.ticket || p.mt5Ticket || "") === String(ticketNum)) ||
+            (orderId && String(p.id) === orderId))
+      );
+
+      if (pos && body.newSl !== undefined && Number(body.newSl) > 0) {
+        const confirmedSl = Number(Number(body.newSl).toFixed(2));
+        pos.slCurrent = confirmedSl;
+        pos.lastLockedSl = confirmedSl;
+        pos.lockStatus = String(body.lockStatus || pos.lockStatus || "PROFIT_LOCKED");
+        writeVpsLog(
+          "INFO",
+          "PROFIT_LOCK_CONFIRM",
+          `[${targetEnv.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] SL terkonfirmasi geser di MT5`,
+          { id: pos.id, ticket: pos.ticket || pos.mt5Ticket, newSl: confirmedSl, lockStatus: pos.lockStatus }
+        );
+        saveStateToDisk(true);
+        broadcastStateToClients(targetEnv, true);
+      }
+
+      return sendJson(res, 200, { ok: true });
     }
 
     if (req.method === "POST" && pathname === "/api/mt5/close-confirm") {

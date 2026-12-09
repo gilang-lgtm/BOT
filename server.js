@@ -605,12 +605,17 @@ function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
 
   if (acc.syncBalanceFromBroker !== false) {
     acc.balance = roundedBal;
-    acc.initialBalance = roundedBal;
-    acc.balanceAnchor = {
-      date: getTodayIsoWib(),
-      balance: roundedBal,
-      updatedAt: new Date().toISOString(),
-    };
+    const curInit = Number(acc.initialBalance ?? 0);
+    if (!Number.isFinite(curInit) || curInit <= 0) {
+      acc.initialBalance = roundedBal;
+    }
+    if (!acc.balanceAnchor || !acc.balanceAnchor.date) {
+      acc.balanceAnchor = {
+        date: getTodayIsoWib(),
+        balance: roundedBal,
+        updatedAt: new Date().toISOString(),
+      };
+    }
   }
 }
 
@@ -781,7 +786,10 @@ function loadStateFromDisk() {
         if (a.syncBalanceFromBroker !== false && a.brokerAccount && Number.isFinite(Number(a.brokerAccount.balance))) {
           a.balance = Number(Number(a.brokerAccount.balance).toFixed(2));
           a.equity = Number(Number(a.brokerAccount.equity ?? a.brokerAccount.balance).toFixed(2));
-          a.initialBalance = a.balance;
+          const curInit = Number(a.initialBalance ?? 0);
+          if (!Number.isFinite(curInit) || curInit <= 0) {
+            a.initialBalance = a.balance;
+          }
         }
       }
 
@@ -796,6 +804,7 @@ function loadStateFromDisk() {
         price: state.price,
         demoJournalCount: state.accounts.demo.journal.length,
         demoArchivedCount: state.accounts.demo.archivedJournal.length,
+        demoInitialBalance: state.accounts.demo.initialBalance,
         demoBalance: state.accounts.demo.balance,
       });
     } else {
@@ -2127,6 +2136,10 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
       : combinedJournal;
 
   const displayedBalance = computeBalanceForDate(acc, filterDate);
+  const actualBalance = Number(acc.balance ?? displayedBalance);
+  const modalAwal = Number(acc.initialBalance ?? actualBalance);
+  const netProfitUsd = Number((actualBalance - modalAwal).toFixed(2));
+  const roiPercent = modalAwal > 0 ? Number(((netProfitUsd / modalAwal) * 100).toFixed(2)) : 0;
 
   const mt5Connected = isMt5Connected(targetEnv, MT5_DISCONNECT_GRACE_MS);
   const isLiveFeedActive =
@@ -2150,10 +2163,12 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
     isAutoExec: acc.isAutoExec,
     isPaused: acc.isPaused,
     syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
-    initialBalance: acc.initialBalance,
+    initialBalance: modalAwal,
     balance: displayedBalance,
-    actualBalance: Number(acc.balance ?? displayedBalance),
+    actualBalance,
     equity: Number(acc.equity ?? displayedBalance),
+    netProfitUsd,
+    roiPercent,
     selectedDate: "ALL",
     availableDates,
     archivedCount: Array.isArray(acc.archivedJournal) ? acc.archivedJournal.length : 0,
@@ -2185,9 +2200,12 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
     livePrice: currentPrice,
     bid: acc.bid ?? state.bid ?? null,
     ask: acc.ask ?? state.ask ?? null,
+    initialBalance: modalAwal,
     balance: displayedBalance,
-    actualBalance: Number(acc.balance ?? displayedBalance),
+    actualBalance,
     equity: Number(acc.equity ?? displayedBalance),
+    netProfitUsd,
+    roiPercent,
     marketCondition: {
       bias: aiEvaluation?.side === "SELL" ? "M5 Bearish / Sell" : "M5 Bullish / Buy",
       session: sess.label,
@@ -2879,3 +2897,4 @@ process.on("SIGTERM", () => {
 server.listen(PORT, "0.0.0.0", () => {
   writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT} (HTTP + WS /ws • ${FOCUSED_SYMBOL} ${LOCKED_TF})`);
 });
+    

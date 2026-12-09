@@ -217,6 +217,10 @@ const DEFAULT_RISK_CONFIG = {
   profitLockEnabled: true,
   lockTriggerR: 0.6,
   lockSecureR: 0.3,
+  lossReentryEnabled: false,
+  lossReentryMode: "delayed_market", // "delayed_market" | "pending_stop"
+  lossReentryDelaySec: 15,
+  lossReentryOffsetPips: 3.0,
 };
 
 function sanitizeRiskConfig(raw = {}) {
@@ -240,11 +244,14 @@ function sanitizeRiskConfig(raw = {}) {
     "maxOpenTrades",
     "lockTriggerR",
     "lockSecureR",
+    "lossReentryDelaySec",
+    "lossReentryOffsetPips",
   ];
   for (const k of numericKeys) {
     const parsed = parseLooseNumber(merged[k], DEFAULT_RISK_CONFIG[k]);
     merged[k] = parsed;
   }
+  merged.lossReentryMode = merged.lossReentryMode === "pending_stop" ? "pending_stop" : "delayed_market";
   return merged;
 }
 
@@ -303,6 +310,10 @@ function createDefaultAccountState(env = "demo", baseBalance = 10) {
     journal: [],
     archivedJournal: [],
     lastAutoSignalAt: 0,
+    lastLossAt: 0,
+    lastLossSide: null,
+    lastLossPrice: null,
+    pendingAfterLoss: null,
   };
 }
 
@@ -1117,6 +1128,7 @@ function triggerWebAutoSignalIfNeeded(envName, evalObj) {
   const targetAcc = getAccount(envName);
   if (!targetAcc.isAutoExec || targetAcc.isPaused) return;
   if (targetAcc.openPositions.length > 0) return;
+  if (targetAcc.pendingAfterLoss && targetAcc.pendingAfterLoss.active) return;
   if (Date.now() - Number(targetAcc.lastAutoSignalAt || 0) < 45000) return;
   if (!evalObj || evalObj.decision !== "VALID" || Number(evalObj.score || 0) < MIN_AI_SCORE) return;
 
@@ -1260,6 +1272,49 @@ function computeLot(acc, slPips) {
   let lot = riskMoney / slUsdPerLot;
   lot = Math.min(lot, Number(cfg.maxLot || 0.5));
   return Number(Math.max(0.01, lot).toFixed(2));
+}
+
+function scheduleAfterLossReentry(acc, closedPos, closePrice, realizedUsd, realizedR) {
+  const rCfg = sanitizeRiskConfig(acc.riskConfig);
+  if (!rCfg.lossReentryEnabled) return;
+  if (!closedPos || closedPos.side === "SKIP") return;
+  if (!(realizedUsd < 0 || realizedR < 0)) return;
+
+  const delaySec = Math.max(1, Number(rCfg.lossReentryDelaySec ?? 15));
+  const offsetPips = Math.max(0, Number(rCfg.lossReentryOffsetPips ?? 3.0));
+  const mode = rCfg.lossReentryMode === "pending_stop" ? "pending_stop" : "delayed_market";
+  const side = String(closedPos.side || "BUY").toUpperCase();
+  const slPips = Math.max(0.5, Number(rCfg.slPipsDefault || XAU_SPEC.defaultSlPips));
+  const lot = computeLot(acc, slPips);
+  const refPx = Number(closePrice || getCurrentPrice());
+
+  acc.lastLossAt = Date.now();
+  acc.lastLossSide = side;
+  acc.lastLossPrice = refPx;
+  acc.pendingAfterLoss = {
+    id: `loss_re_${acc.env}_${Date.now()}`,
+    active: true,
+    mode,
+    side,
+    lot,
+    referencePrice: refPx,
+    offsetPips,
+    executeAfterAt: Date.now() + delaySec * 1000,
+    createdAt: new Date().toISOString(),
+  };
+
+  writeVpsLog(
+    "INFO",
+    "LOSS_REENTRY",
+    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Trade rugi terdeteksi, pending re-entry (${mode}) dijadwalkan dalam ${delaySec} detik`,
+    {
+      side,
+      lot,
+      delaySec,
+      offsetPips,
+      referencePrice: refPx,
+    }
+  );
 }
 
 function recordMt5OpenedPosition(acc, body = {}) {
@@ -1427,6 +1482,8 @@ function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, r
     acc.archivedJournal = [...overflow, ...(acc.archivedJournal || [])].slice(0, 1500);
     acc.journal = acc.journal.slice(0, 500);
   }
+
+  scheduleAfterLossReentry(acc, pos, closePrice, roundedUsd, realizedR);
 
   writeVpsLog(
     roundedUsd >= 0 ? "INFO" : "WARN",
@@ -1662,6 +1719,82 @@ function syncMt5LivePositions(acc, body = {}) {
   return updated;
 }
 
+function processPendingAfterLoss(acc, currentPrice, cfg) {
+  const pLoss = acc.pendingAfterLoss;
+  if (!pLoss || !pLoss.active) return false;
+
+  if (!cfg.lossReentryEnabled) {
+    acc.pendingAfterLoss = null;
+    return true;
+  }
+
+  if (Date.now() < Number(pLoss.executeAfterAt || 0)) {
+    return false;
+  }
+
+  if (!isMt5Connected(acc.env) || !acc.isAutoExec || acc.isPaused) {
+    return false;
+  }
+
+  const guard = checkGuards(acc);
+  if (guard.blocked) {
+    acc.pendingAfterLoss = null;
+    writeVpsLog(
+      "WARN",
+      "LOSS_REENTRY",
+      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] Pending re-entry dibatalkan oleh guard: ${guard.reason}`
+    );
+    return true;
+  }
+
+  const spec = XAU_SPEC;
+  const side = String(pLoss.side || "BUY").toUpperCase();
+  const slPips = Math.max(0.5, Number(cfg.slPipsDefault || spec.defaultSlPips));
+  const tpPips = resolveTargetTpPips(cfg, slPips);
+  const lot = computeLot(acc, slPips);
+  const offsetPts = Math.max(0, Number(pLoss.offsetPips ?? 3.0)) / spec.pipsPerPoint;
+
+  acc.pendingAfterLoss = null;
+
+  if (pLoss.mode === "pending_stop") {
+    const triggerPrice = Number(
+      (side === "BUY" ? currentPrice + offsetPts : currentPrice - offsetPts).toFixed(2)
+    );
+    const slDist = slPips / spec.pipsPerPoint;
+    const tpDist = tpPips / spec.pipsPerPoint;
+    const slPrice = Number((side === "BUY" ? triggerPrice - slDist : triggerPrice + slDist).toFixed(2));
+    const tpPrice = Number((side === "BUY" ? triggerPrice + tpDist : triggerPrice - tpDist).toFixed(2));
+    const orderId = `pend_loss_${acc.env}_${Date.now()}`;
+
+    queueMt5Command(acc.env, {
+      action: "PENDING_OPEN",
+      pendingType: side === "BUY" ? "BUY_STOP" : "SELL_STOP",
+      side,
+      symbol: FOCUSED_SYMBOL,
+      brokerSymbol: spec.brokerSymbol,
+      lot,
+      triggerPrice,
+      slPips,
+      tpPips,
+      slPrice,
+      tpPrice,
+      source: "AFTER_LOSS_PENDING",
+      orderId,
+    });
+
+    writeVpsLog(
+      "INFO",
+      "LOSS_REENTRY",
+      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Perintah PENDING_OPEN (${side === "BUY" ? "BUY_STOP" : "SELL_STOP"}) dikirim ke MT5`,
+      { orderId, lot, triggerPrice, slPrice, tpPrice }
+    );
+    return true;
+  }
+
+  openSignalPositions(acc.env, side, null, 1, "AFTER_LOSS_DELAY");
+  return true;
+}
+
 function monitorAccountPositions(acc) {
   if (!isMt5Connected(acc.env)) {
     return false;
@@ -1677,7 +1810,7 @@ function monitorAccountPositions(acc) {
   const lockTriggerR = Math.max(0.05, Number(cfg.lockTriggerR ?? 0.6));
   const lockSecureR = Math.max(0.05, Number(cfg.lockSecureR ?? 0.3));
 
-  let changed = false;
+  let changed = processPendingAfterLoss(acc, currentPrice, cfg);
   const stillOpen = [];
 
   for (const pos of acc.openPositions) {
@@ -2145,6 +2278,8 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
   const isLiveFeedActive =
     mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 15000);
 
+  const pLoss = acc.pendingAfterLoss && acc.pendingAfterLoss.active ? acc.pendingAfterLoss : null;
+
   const flatState = {
     broker: "exness",
     timeframe: LOCKED_TF,
@@ -2178,6 +2313,7 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
     riskConfig: acc.riskConfig,
     sessionConfig: state.sessionConfig,
     newsConfig: state.newsConfig,
+    pendingAfterLoss: pLoss,
     aiEvaluation,
     openPositions: acc.openPositions,
     journal: filteredJournal.slice(0, 200),
@@ -2206,6 +2342,7 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
     equity: Number(acc.equity ?? displayedBalance),
     netProfitUsd,
     roiPercent,
+    pendingAfterLoss: pLoss,
     marketCondition: {
       bias: aiEvaluation?.side === "SELL" ? "M5 Bearish / Sell" : "M5 Bullish / Buy",
       session: sess.label,
@@ -2414,7 +2551,18 @@ const server = http.createServer(async (req, res) => {
       const acc = getAccount(targetEnv);
 
       const topLevelRiskHints = {};
-      for (const hintKey of ["minTpPips", "tpPipsDefault", "quickClosePips", "quickCloseUsd", "slPipsDefault", "rrTarget"]) {
+      for (const hintKey of [
+        "minTpPips",
+        "tpPipsDefault",
+        "quickClosePips",
+        "quickCloseUsd",
+        "slPipsDefault",
+        "rrTarget",
+        "lossReentryEnabled",
+        "lossReentryMode",
+        "lossReentryDelaySec",
+        "lossReentryOffsetPips",
+      ]) {
         if (body[hintKey] !== undefined) topLevelRiskHints[hintKey] = body[hintKey];
       }
 
@@ -2424,6 +2572,9 @@ const server = http.createServer(async (req, res) => {
           ...(body.riskConfig || {}),
           ...topLevelRiskHints,
         });
+        if (!acc.riskConfig.lossReentryEnabled) {
+          acc.pendingAfterLoss = null;
+        }
       }
       if (body.sessionConfig) {
         state.sessionConfig = { ...state.sessionConfig, ...body.sessionConfig };
@@ -2465,9 +2616,10 @@ const server = http.createServer(async (req, res) => {
         tpUsd: acc.riskConfig.quickCloseUsd,
         tpPips: resolveTargetTpPips(acc.riskConfig, acc.riskConfig.slPipsDefault),
         slPips: acc.riskConfig.slPipsDefault,
-        profitLockEnabled: acc.riskConfig.profitLockEnabled,
-        lockTriggerR: acc.riskConfig.lockTriggerR,
-        lockSecureR: acc.riskConfig.lockSecureR,
+        lossReentryEnabled: acc.riskConfig.lossReentryEnabled,
+        lossReentryMode: acc.riskConfig.lossReentryMode,
+        lossReentryDelaySec: acc.riskConfig.lossReentryDelaySec,
+        lossReentryOffsetPips: acc.riskConfig.lossReentryOffsetPips,
       });
       return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
     }
@@ -2585,6 +2737,7 @@ const server = http.createServer(async (req, res) => {
       acc.equity = cleanBalance;
       acc.openPositions = [];
       acc.journal = [];
+      acc.pendingAfterLoss = null;
       acc.balanceAnchor = {
         date: getTodayIsoWib(),
         balance: cleanBalance,
@@ -2897,4 +3050,3 @@ process.on("SIGTERM", () => {
 server.listen(PORT, "0.0.0.0", () => {
   writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT} (HTTP + WS /ws • ${FOCUSED_SYMBOL} ${LOCKED_TF})`);
 });
-    

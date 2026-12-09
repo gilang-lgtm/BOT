@@ -16,6 +16,7 @@ const SERVER_AUTO_OPEN = String(process.env.SERVER_AUTO_OPEN || "true").trim().t
 const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
 const WS_BROADCAST_MIN_INTERVAL_MS = Math.max(50, Number(process.env.WS_BROADCAST_MIN_INTERVAL_MS || 120));
 const CLOSE_CONFIRM_TIMEOUT_MS = Math.max(3000, Number(process.env.CLOSE_CONFIRM_TIMEOUT_MS || 15000));
+const MT5_DISCONNECT_GRACE_MS = Math.max(5000, Number(process.env.MT5_DISCONNECT_GRACE_MS || 12000));
 const LOCKED_TF = "M5";
 let barsAreReal = false;
 const FOCUSED_SYMBOL = "XAU/USD";
@@ -372,7 +373,7 @@ let lastMt5HeartbeatAt = { demo: 0, real: 0 };
 let lastMt5SymbolTickAt = 0;
 let lastExternalLiveAt = 0;
 let lastWsTickAt = 0;
-let liveFeedSource = "SIMULATION";
+let liveFeedSource = "MT5_DISCONNECTED";
 let pendingMt5Commands = { demo: [], real: [] };
 
 let lastGeminiCallAt = 0;
@@ -388,6 +389,19 @@ let isShuttingDown = false;
 let wss = null;
 let lastWsBroadcastAt = 0;
 let wsBroadcastTimer = null;
+
+function isMt5Connected(envName = null, maxAgeMs = MT5_DISCONNECT_GRACE_MS) {
+  const symRecent = Date.now() - Number(lastMt5SymbolTickAt || 0) < maxAgeMs;
+  if (envName) {
+    const targetEnv = normalizeEnv(envName);
+    const hbRecent = Date.now() - Number(lastMt5HeartbeatAt[targetEnv] || 0) < maxAgeMs;
+    return symRecent || hbRecent;
+  }
+  const anyHbRecent =
+    Date.now() - Number(lastMt5HeartbeatAt.demo || 0) < maxAgeMs ||
+    Date.now() - Number(lastMt5HeartbeatAt.real || 0) < maxAgeMs;
+  return symRecent || anyHbRecent;
+}
 
 function isBridgeTokenValid(req, body = {}) {
   if (!MT5_BRIDGE_TOKEN) return true;
@@ -1089,6 +1103,8 @@ async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
 
 function triggerWebAutoSignalIfNeeded(envName, evalObj) {
   if (!SERVER_AUTO_OPEN) return;
+  if (!isMt5Connected(envName)) return;
+
   const targetAcc = getAccount(envName);
   if (!targetAcc.isAutoExec || targetAcc.isPaused) return;
   if (targetAcc.openPositions.length > 0) return;
@@ -1105,6 +1121,7 @@ function triggerWebAutoSignalIfNeeded(envName, evalObj) {
 
 function triggerGeminiEvaluationIfNeeded(envName, bars, cleanPrice, localEval) {
   if (!GEMINI_API_KEY) return;
+  if (!isMt5Connected(envName)) return;
   if (Date.now() < geminiBackoffUntil) return;
   if (geminiInFlight) return;
   if (Date.now() - lastGeminiCallAt < GEMINI_EVAL_COOLDOWN_MS) return;
@@ -1637,6 +1654,10 @@ function syncMt5LivePositions(acc, body = {}) {
 }
 
 function monitorAccountPositions(acc) {
+  if (!isMt5Connected(acc.env)) {
+    return false;
+  }
+
   const spec = XAU_SPEC;
   const currentPrice = getCurrentPrice();
   const cfg = sanitizeRiskConfig(acc.riskConfig);
@@ -1770,6 +1791,16 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
   const spec = XAU_SPEC;
   const evalObj = getSymbolEval();
   const entryPrice = getCurrentPrice();
+
+  if (sourceMode !== "MANUAL" && !isMt5Connected(acc.env)) {
+    writeVpsLog(
+      "WARN",
+      "MT5_OFFLINE_BLOCK",
+      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Auto-open ${side} dihentikan karena koneksi Exness Bridge MT5 terputus`,
+      { mode: sourceMode }
+    );
+    return { ok: false, blocked: true, reason: "Koneksi Exness Bridge MT5 terputus" };
+  }
 
   if (side === "SKIP") {
     acc.journal.unshift({
@@ -1981,7 +2012,7 @@ function connectRealtimePriceWebSocket() {
 
   ws.addEventListener("message", (event) => {
     const activeAcc = getAccount(state.activeEnv);
-    if (activeAcc.isPaused) return;
+    if (activeAcc.isPaused || !isMt5Connected(activeAcc.env)) return;
 
     try {
       const rawText = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
@@ -2022,7 +2053,7 @@ function connectRealtimePriceWebSocket() {
 async function fetchRealtimeRestBackup() {
   if (!LIVE_PRICE_API_KEY) return;
   const activeAcc = getAccount(state.activeEnv);
-  if (activeAcc.isPaused) return;
+  if (activeAcc.isPaused || !isMt5Connected(activeAcc.env)) return;
   if (Date.now() - lastMt5SymbolTickAt < 10000) return;
   if (Date.now() - lastWsTickAt < 1500) return;
 
@@ -2045,16 +2076,21 @@ function advanceMarketTick() {
   const activeAcc = getAccount(state.activeEnv);
   if (activeAcc.isPaused) return;
 
+  if (!isMt5Connected(activeAcc.env)) {
+    liveFeedSource = "MT5_DISCONNECTED";
+    return;
+  }
+
   const spec = XAU_SPEC;
   const mt5SymRecent = Date.now() - lastMt5SymbolTickAt < 10000;
   const mt5Recent = Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000;
   const freshExternalTick = Date.now() - lastExternalLiveAt < 4000;
 
-  if (!mt5SymRecent && !mt5Recent && !freshExternalTick) {
+  if (!mt5SymRecent && !mt5Recent && !freshExternalTick && LIVE_PRICE_API_KEY) {
     const prevPrice = getCurrentPrice();
     const microStep = Math.sin(Date.now() / 1600) * (spec.simStep * 0.6) + (Math.random() - 0.5) * spec.simStep;
     const nextPrice = Number(Math.max(10, prevPrice + microStep).toFixed(2));
-    applyIncomingPrice(nextPrice, LIVE_PRICE_API_KEY ? "MICRO_TICK" : "SIMULATION");
+    applyIncomingPrice(nextPrice, "MICRO_TICK");
   }
   monitorAllAccountsPositions();
 }
@@ -2092,9 +2128,7 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
 
   const displayedBalance = computeBalanceForDate(acc, filterDate);
 
-  const mt5Connected =
-    Date.now() - lastMt5SymbolTickAt < 12000 ||
-    Date.now() - (lastMt5HeartbeatAt[targetEnv] || 0) < 12000;
+  const mt5Connected = isMt5Connected(targetEnv, MT5_DISCONNECT_GRACE_MS);
   const isLiveFeedActive =
     mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 15000);
 
@@ -2147,7 +2181,7 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
     symbolSpec: spec,
     mt5Connected,
     liveFeedActive: isLiveFeedActive,
-    liveFeedSource,
+    liveFeedSource: mt5Connected ? liveFeedSource : "MT5_DISCONNECTED",
     livePrice: currentPrice,
     bid: acc.bid ?? state.bid ?? null,
     ask: acc.ask ?? state.ask ?? null,

@@ -1,6 +1,7 @@
 import http from "http";
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import { URL, fileURLToPath } from "url";
 import { WebSocketServer, WebSocket } from "ws";
 
@@ -8,8 +9,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const TERMINAL_EMAIL = String(process.env.TERMINAL_EMAIL || "jessicantik@gmail.com").trim().toLowerCase();
-const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicantik");
 const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
 const SERVER_AUTO_OPEN = String(process.env.SERVER_AUTO_OPEN || "true").trim().toLowerCase() === "true";
@@ -19,7 +18,6 @@ const CLOSE_CONFIRM_TIMEOUT_MS = Math.max(3000, Number(process.env.CLOSE_CONFIRM
 const MT5_DISCONNECT_GRACE_MS = Math.max(5000, Number(process.env.MT5_DISCONNECT_GRACE_MS || 12000));
 const PROFIT_LOCK_RETRY_MS = Math.max(2500, Number(process.env.PROFIT_LOCK_RETRY_MS || 4000));
 const LOCKED_TF = "M5";
-let barsAreReal = false;
 const FOCUSED_SYMBOL = "XAU/USD";
 
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || "").trim();
@@ -29,56 +27,57 @@ const GEMINI_EVAL_COOLDOWN_MS = Math.max(5000, Number(process.env.GEMINI_EVAL_CO
 const GEMINI_TIMEOUT_MS = Math.max(2000, Number(process.env.GEMINI_TIMEOUT_MS || 8000));
 const GEMINI_BACKOFF_MS = Math.max(15000, Number(process.env.GEMINI_BACKOFF_MS || 60000));
 
-function resolveStateFilePath() {
-  if (process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
-    return String(process.env.STATE_FILE_PATH).trim();
-  }
-
-  const candidates = [
-    "/data/terminal-state.json",
-    "/data/data/terminal-state.json",
-    "/mnt/data/terminal-state.json",
-    path.join(__dirname, "data", "terminal-state.json"),
-  ];
-
-  for (const p of candidates) {
-    try {
-      if (fs.existsSync(p) && fs.statSync(p).isFile()) {
-        return p;
-      }
-    } catch {}
-  }
-
-  for (const mountDir of ["/data", "/mnt/data"]) {
-    try {
-      if (fs.existsSync(mountDir) && fs.statSync(mountDir).isDirectory()) {
-        const entries = fs.readdirSync(mountDir, { withFileTypes: true });
-        const jsonFiles = entries
-          .filter((e) => e.isFile() && e.name.endsWith(".json") && !e.name.endsWith(".tmp"))
-          .map((e) => {
-            const full = path.join(mountDir, e.name);
-            return { full, mtime: fs.statSync(full).mtimeMs };
-          })
-          .sort((a, b) => b.mtime - a.mtime);
-
-        if (jsonFiles.length > 0) {
-          return jsonFiles[0].full;
-        }
-        return path.join(mountDir, "terminal-state.json");
-      }
-    } catch {}
-  }
-
-  return path.join(__dirname, "data", "terminal-state.json");
-}
-
-const STATE_FILE_PATH = resolveStateFilePath();
-const LOG_FILE_PATH = process.env.LOG_FILE_PATH || path.join(path.dirname(STATE_FILE_PATH), "terminal-events.log");
-const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
-
 const LIVE_PRICE_API_KEY = String(process.env.FINNHUB_API_KEY || "").trim();
 const LIVE_POLL_INTERVAL_MS = Math.max(1500, Number(process.env.LIVE_POLL_INTERVAL_MS || 2500));
 const EXECUTION_MODE = String(process.env.EXECUTION_MODE || process.env.EXECUTION || "paper").trim().toLowerCase();
+
+const ACCOUNT_SLOTS = ["account1", "account2"];
+
+const ACCOUNT_PROFILES = {
+  account1: {
+    id: "account1",
+    label: "AKUN 1",
+    email: String(process.env.ACCOUNT1_EMAIL || process.env.TERMINAL_EMAIL || "jessicantik@gmail.com").trim().toLowerCase(),
+    password: String(process.env.ACCOUNT1_PASSWORD || process.env.TERMINAL_PASSWORD || "jessicantik"),
+    bridgeToken: String(process.env.ACCOUNT1_BRIDGE_TOKEN || MT5_BRIDGE_TOKEN).trim(),
+  },
+  account2: {
+    id: "account2",
+    label: "AKUN 2",
+    email: String(process.env.ACCOUNT2_EMAIL || "trader2@gmail.com").trim().toLowerCase(),
+    password: String(process.env.ACCOUNT2_PASSWORD || "trader2123"),
+    bridgeToken: String(process.env.ACCOUNT2_BRIDGE_TOKEN || MT5_BRIDGE_TOKEN).trim(),
+  },
+};
+
+function resolveBaseDataDir() {
+  if (process.env.STATE_DIR && String(process.env.STATE_DIR).trim()) {
+    return String(process.env.STATE_DIR).trim();
+  }
+  if (process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
+    return path.dirname(String(process.env.STATE_FILE_PATH).trim());
+  }
+  for (const mountDir of ["/data", "/mnt/data"]) {
+    try {
+      if (fs.existsSync(mountDir) && fs.statSync(mountDir).isDirectory()) {
+        return mountDir;
+      }
+    } catch {}
+  }
+  return path.join(__dirname, "data");
+}
+
+const DATA_DIR = resolveBaseDataDir();
+const LOG_FILE_PATH = process.env.LOG_FILE_PATH || path.join(DATA_DIR, "terminal-events.log");
+const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
+
+function getAccountStateFilePath(accountId) {
+  const cleanId = normalizeAccountId(accountId);
+  if (cleanId === "account1" && process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
+    return String(process.env.STATE_FILE_PATH).trim();
+  }
+  return path.join(DATA_DIR, `terminal-state-${cleanId}.json`);
+}
 
 const XAU_SPEC = {
   symbol: FOCUSED_SYMBOL,
@@ -99,6 +98,21 @@ const XAU_SPEC = {
   simDrift: 1.1,
   simStep: 0.08,
 };
+
+function normalizeAccountId(raw) {
+  const v = String(raw || "").trim().toLowerCase();
+  if (v === "2" || v === "acc2" || v === "account2" || v === "akun2") return "account2";
+  return "account1";
+}
+
+function findAccountIdByEmail(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  if (!clean) return null;
+  for (const slot of ACCOUNT_SLOTS) {
+    if (ACCOUNT_PROFILES[slot].email === clean) return slot;
+  }
+  return null;
+}
 
 function parseLooseNumber(val, fallback = null) {
   if (val === undefined || val === null || val === "") return fallback;
@@ -164,6 +178,7 @@ function writeVpsLog(level, category, message, meta = null) {
   }
 }
 
+/* ================= SHARED MARKET FEED (HARGA & CANDLE XAU/USD M5) ================= */
 function createInitialBars(basePriceOverride = null, count = 80) {
   const spec = XAU_SPEC;
   const basePrice = Number(basePriceOverride || spec.defaultPrice);
@@ -186,15 +201,67 @@ function createInitialBars(basePriceOverride = null, count = 80) {
   return bars;
 }
 
-function ensureBarsCurrentTime(bars, fallbackPrice) {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const lastBar = Array.isArray(bars) && bars.length > 0 ? bars[bars.length - 1] : null;
-  if (!lastBar || (!barsAreReal && Math.abs(nowSec - Number(lastBar.time || 0)) > 1800)) {
-    return createInitialBars(fallbackPrice, 80);
-  }
-  return bars;
+function createDefaultEvaluation(priceOverride = null) {
+  const p = Number(priceOverride || XAU_SPEC.defaultPrice);
+  return {
+    symbol: FOCUSED_SYMBOL,
+    timeframe: LOCKED_TF,
+    score: 65,
+    decision: "VALID",
+    setupType: "M5 GEMINI + STRUCTURE",
+    side: "BUY",
+    price: p,
+    trend: "M5 Bullish",
+    sweep: "Candle Verified",
+    engine: GEMINI_API_KEY ? `GEMINI (${GEMINI_MODEL})` : "LOCAL_HEURISTIC",
+    reasons: [
+      `+ Analisa detail candle & struktur M5 (${FOCUSED_SYMBOL})`,
+      `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
+      `+ Engine evaluasi: ${GEMINI_API_KEY ? GEMINI_MODEL : "Lokal (set GEMINI_API_KEY untuk Gemini)"}`,
+    ],
+  };
 }
 
+const marketFeed = {
+  price: XAU_SPEC.defaultPrice,
+  bid: null,
+  ask: null,
+  bars: createInitialBars(XAU_SPEC.defaultPrice, 80),
+  barsAreReal: false,
+  aiEvaluation: createDefaultEvaluation(XAU_SPEC.defaultPrice),
+  lastExternalLiveAt: 0,
+  lastWsTickAt: 0,
+  liveFeedSource: "MT5_DISCONNECTED",
+};
+
+function getCurrentPrice() {
+  const p = Number(marketFeed.price);
+  return Number.isFinite(p) && p > 10 ? p : XAU_SPEC.defaultPrice;
+}
+
+function getSymbolBars() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const lastBar = Array.isArray(marketFeed.bars) && marketFeed.bars.length > 0
+    ? marketFeed.bars[marketFeed.bars.length - 1]
+    : null;
+  if (!lastBar || (!marketFeed.barsAreReal && Math.abs(nowSec - Number(lastBar.time || 0)) > 1800)) {
+    marketFeed.bars = createInitialBars(getCurrentPrice(), 80);
+  }
+  return marketFeed.bars;
+}
+
+function getSymbolEval() {
+  const evalObj = {
+    ...createDefaultEvaluation(getCurrentPrice()),
+    ...(marketFeed.aiEvaluation && typeof marketFeed.aiEvaluation === "object" ? marketFeed.aiEvaluation : {}),
+    symbol: FOCUSED_SYMBOL,
+    timeframe: LOCKED_TF,
+  };
+  marketFeed.aiEvaluation = evalObj;
+  return evalObj;
+}
+
+/* ================= KONFIGURASI DEFAULT & STATE PER AKUN (TERISOLASI PENUH) ================= */
 const DEFAULT_RISK_CONFIG = {
   lotMode: "fixed_lot",
   fixedLot: 0.01,
@@ -203,11 +270,11 @@ const DEFAULT_RISK_CONFIG = {
   entriesPerSignal: 1,
   quickCloseEnabled: true,
   quickClosePips: 5.0,
-  quickCloseUsd: 0.1,
+  quickCloseUsd: 0.5,
   minTpPips: 0,
   tpPipsDefault: 0,
   slPipsDefault: 10.0,
-  maxLossUsdPerPos: 1.5,
+  maxLossUsdPerPos: 1.0,
   rrTarget: 1.5,
   slBufferAtr: 0.15,
   ddGuardEnabled: true,
@@ -215,11 +282,21 @@ const DEFAULT_RISK_CONFIG = {
   maxDailyLossPct: 5.0,
   maxConsecLoss: 3,
   maxOpenTrades: 10,
-  profitLockEnabled: true,
+  profitLockEnabled: false,
   lockTriggerR: 0.6,
   lockSecureR: 0.3,
+  pendingAfterSlEnabled: false,
+  pendingAfterSl: {
+    enabled: false,
+    orderType: "reverse",
+    offsetPips: 5.0,
+    lotMultiplier: 1.0,
+    fixedLot: 0.01,
+    maxOrders: 1,
+    expiryMinutes: 30,
+  },
   lossReentryEnabled: false,
-  lossReentryMode: "delayed_market", // "delayed_market" | "pending_stop"
+  lossReentryMode: "delayed_market",
   lossReentryDelaySec: 15,
   lossReentryOffsetPips: 3.0,
 };
@@ -249,9 +326,22 @@ function sanitizeRiskConfig(raw = {}) {
     "lossReentryOffsetPips",
   ];
   for (const k of numericKeys) {
-    const parsed = parseLooseNumber(merged[k], DEFAULT_RISK_CONFIG[k]);
-    merged[k] = parsed;
+    merged[k] = parseLooseNumber(merged[k], DEFAULT_RISK_CONFIG[k]);
   }
+
+  const rawPo = raw?.pendingAfterSl && typeof raw.pendingAfterSl === "object" ? raw.pendingAfterSl : {};
+  const poEnabled = Boolean(rawPo.enabled ?? merged.pendingAfterSlEnabled ?? false);
+  merged.pendingAfterSlEnabled = poEnabled;
+  merged.pendingAfterSl = {
+    enabled: poEnabled,
+    orderType: String(rawPo.orderType || merged.pendingAfterSl?.orderType || "reverse"),
+    offsetPips: Math.max(0, parseLooseNumber(rawPo.offsetPips, 5.0)),
+    lotMultiplier: Math.max(0.01, parseLooseNumber(rawPo.lotMultiplier, 1.0)),
+    fixedLot: Math.max(0.01, parseLooseNumber(rawPo.fixedLot, 0.01)),
+    maxOrders: Math.max(1, Math.round(parseLooseNumber(rawPo.maxOrders, 1))),
+    expiryMinutes: Math.max(0, Math.round(parseLooseNumber(rawPo.expiryMinutes, 30))),
+  };
+
   merged.lossReentryMode = merged.lossReentryMode === "pending_stop" ? "pending_stop" : "delayed_market";
   return merged;
 }
@@ -261,20 +351,15 @@ function resolveTargetTpPips(cfg, slPips) {
   const tpPipsDefault = Number(cfg.tpPipsDefault ?? 0);
   const quickClosePips = Number(cfg.quickClosePips ?? 0);
 
-  if (Number.isFinite(minTpPips) && minTpPips > 0) {
-    return Number(minTpPips.toFixed(1));
-  }
-  if (Number.isFinite(tpPipsDefault) && tpPipsDefault > 0) {
-    return Number(tpPipsDefault.toFixed(1));
-  }
-  if (Number.isFinite(quickClosePips) && quickClosePips > 0) {
-    return Number(quickClosePips.toFixed(1));
-  }
+  if (Number.isFinite(minTpPips) && minTpPips > 0) return Number(minTpPips.toFixed(1));
+  if (Number.isFinite(tpPipsDefault) && tpPipsDefault > 0) return Number(tpPipsDefault.toFixed(1));
+  if (Number.isFinite(quickClosePips) && quickClosePips > 0) return Number(quickClosePips.toFixed(1));
   return Number((slPips * Number(cfg.rrTarget || 1.5)).toFixed(1));
 }
 
-function createDefaultAccountState(env = "demo", baseBalance = 10) {
+function createDefaultSubAccount(accountId, env = "demo", baseBalance = 100) {
   return {
+    accountId,
     broker: "exness",
     env,
     symbol: FOCUSED_SYMBOL,
@@ -299,6 +384,7 @@ function createDefaultAccountState(env = "demo", baseBalance = 10) {
     },
     brokerAccount: {
       broker: "exness",
+      accountId,
       env,
       symbol: FOCUSED_SYMBOL,
       balance: baseBalance,
@@ -306,7 +392,7 @@ function createDefaultAccountState(env = "demo", baseBalance = 10) {
       syncBalanceFromBroker: true,
       lastSyncAt: null,
     },
-    riskConfig: { ...DEFAULT_RISK_CONFIG },
+    riskConfig: sanitizeRiskConfig({}),
     openPositions: [],
     journal: [],
     archivedJournal: [],
@@ -318,149 +404,98 @@ function createDefaultAccountState(env = "demo", baseBalance = 10) {
   };
 }
 
-function createDefaultEvaluation(priceOverride = null) {
-  const p = Number(priceOverride || XAU_SPEC.defaultPrice);
+function createDefaultAccountRootState(accountId) {
+  const profile = ACCOUNT_PROFILES[accountId] || ACCOUNT_PROFILES.account1;
   return {
-    symbol: FOCUSED_SYMBOL,
+    accountId: profile.id,
+    accountLabel: profile.label,
+    broker: "exness",
     timeframe: LOCKED_TF,
-    score: 65,
-    decision: "VALID",
-    setupType: "M5 GEMINI + STRUCTURE",
-    side: "BUY",
-    price: p,
-    trend: "M5 Bullish",
-    sweep: "Candle Verified",
-    engine: GEMINI_API_KEY ? `GEMINI (${GEMINI_MODEL})` : "LOCAL_HEURISTIC",
-    reasons: [
-      `+ Analisa detail candle & struktur M5 (${FOCUSED_SYMBOL})`,
-      `+ Minimum skor AI scalping: ${MIN_AI_SCORE}/100`,
-      `+ Engine evaluasi: ${GEMINI_API_KEY ? GEMINI_MODEL : "Lokal (set GEMINI_API_KEY untuk Gemini)"}`,
-    ],
+    activeEnv: "demo",
+    activeSymbol: FOCUSED_SYMBOL,
+    sessionConfig: {
+      enabled: false,
+      asia: true,
+      london: true,
+      newYork: true,
+      customStartWib: "00:00",
+      customEndWib: "23:59",
+      spreadGuardEnabled: true,
+      maxSpreadPips: XAU_SPEC.maxSpreadPips,
+    },
+    newsConfig: {
+      enabled: false,
+      beforeMin: 30,
+      afterMin: 30,
+      events: [],
+    },
+    accounts: {
+      demo: createDefaultSubAccount(profile.id, "demo", 100),
+      real: createDefaultSubAccount(profile.id, "real", 100),
+    },
   };
 }
 
-const DEFAULT_STATE = {
-  broker: "exness",
-  timeframe: LOCKED_TF,
-  activeEnv: "demo",
-  activeSymbol: FOCUSED_SYMBOL,
-  price: XAU_SPEC.defaultPrice,
-  bid: null,
-  ask: null,
-  prices: {
-    [FOCUSED_SYMBOL]: XAU_SPEC.defaultPrice,
+/* ================= STORE TERISOLASI PER AKUN ================= */
+const accountStores = {
+  account1: {
+    id: "account1",
+    state: createDefaultAccountRootState("account1"),
+    lastMt5HeartbeatAt: { demo: 0, real: 0 },
+    lastMt5SymbolTickAt: 0,
+    pendingMt5Commands: { demo: [], real: [] },
+    lastDiskSaveAt: 0,
+    diskSaveTimer: null,
+    lastWsBroadcastAt: 0,
+    wsBroadcastTimer: null,
   },
-  bars: createInitialBars(XAU_SPEC.defaultPrice, 80),
-  barsBySymbol: {
-    [FOCUSED_SYMBOL]: createInitialBars(XAU_SPEC.defaultPrice, 80),
-  },
-  aiEvaluation: createDefaultEvaluation(XAU_SPEC.defaultPrice),
-  evalBySymbol: {
-    [FOCUSED_SYMBOL]: createDefaultEvaluation(XAU_SPEC.defaultPrice),
-  },
-  sessionConfig: {
-    enabled: false,
-    asia: true,
-    london: true,
-    newYork: true,
-    customStartWib: "00:00",
-    customEndWib: "23:59",
-    spreadGuardEnabled: true,
-    maxSpreadPips: XAU_SPEC.maxSpreadPips,
-  },
-  newsConfig: {
-    enabled: false,
-    beforeMin: 30,
-    afterMin: 30,
-    events: [],
-  },
-  accounts: {
-    demo: createDefaultAccountState("demo", 10),
-    real: createDefaultAccountState("real", 10),
+  account2: {
+    id: "account2",
+    state: createDefaultAccountRootState("account2"),
+    lastMt5HeartbeatAt: { demo: 0, real: 0 },
+    lastMt5SymbolTickAt: 0,
+    pendingMt5Commands: { demo: [], real: [] },
+    lastDiskSaveAt: 0,
+    diskSaveTimer: null,
+    lastWsBroadcastAt: 0,
+    wsBroadcastTimer: null,
   },
 };
 
-let state = JSON.parse(JSON.stringify(DEFAULT_STATE));
-let lastMt5HeartbeatAt = { demo: 0, real: 0 };
-let lastMt5SymbolTickAt = 0;
-let lastExternalLiveAt = 0;
-let lastWsTickAt = 0;
-let liveFeedSource = "MT5_DISCONNECTED";
-let pendingMt5Commands = { demo: [], real: [] };
+const activeAuthTokens = new Map(); // token -> { accountId, email, createdAt }
 
-let lastGeminiCallAt = 0;
-let geminiInFlight = false;
-let geminiBackoffUntil = 0;
-
-let lastDiskSaveAt = 0;
-let diskSaveTimer = null;
-let priceWs = null;
-let wsReconnectTimer = null;
-let isShuttingDown = false;
-
-let wss = null;
-let lastWsBroadcastAt = 0;
-let wsBroadcastTimer = null;
-
-function isMt5Connected(envName = null, maxAgeMs = MT5_DISCONNECT_GRACE_MS) {
-  const symRecent = Date.now() - Number(lastMt5SymbolTickAt || 0) < maxAgeMs;
-  if (envName) {
-    const targetEnv = normalizeEnv(envName);
-    const hbRecent = Date.now() - Number(lastMt5HeartbeatAt[targetEnv] || 0) < maxAgeMs;
-    return symRecent || hbRecent;
-  }
-  const anyHbRecent =
-    Date.now() - Number(lastMt5HeartbeatAt.demo || 0) < maxAgeMs ||
-    Date.now() - Number(lastMt5HeartbeatAt.real || 0) < maxAgeMs;
-  return symRecent || anyHbRecent;
-}
-
-function isBridgeTokenValid(req, body = {}) {
-  if (!MT5_BRIDGE_TOKEN) return true;
-  const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
-  return incomingToken === MT5_BRIDGE_TOKEN;
-}
-
-function queueMt5Command(env, cmdObj) {
-  const targetEnv = normalizeEnv(env);
-  if (!Array.isArray(pendingMt5Commands[targetEnv])) {
-    pendingMt5Commands[targetEnv] = [];
-  }
-
-  if (String(cmdObj?.action || "").toUpperCase() === "MODIFY_SL") {
-    pendingMt5Commands[targetEnv] = pendingMt5Commands[targetEnv].filter((c) => {
-      if (String(c?.action || "").toUpperCase() !== "MODIFY_SL") return true;
-      const sameOrder = cmdObj.orderId && c.orderId === cmdObj.orderId;
-      const sameTicket = cmdObj.ticket && Number(c.ticket) === Number(cmdObj.ticket);
-      return !(sameOrder || sameTicket);
-    });
-  }
-
-  pendingMt5Commands[targetEnv].push({
-    id: `cmd_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
-    createdAt: new Date().toISOString(),
-    symbol: FOCUSED_SYMBOL,
-    brokerSymbol: XAU_SPEC.brokerSymbol,
-    timeframe: LOCKED_TF,
-    ...cmdObj,
+function issueSessionToken(accountId, email) {
+  const token = crypto.randomBytes(24).toString("hex");
+  activeAuthTokens.set(token, {
+    accountId: normalizeAccountId(accountId),
+    email,
+    createdAt: Date.now(),
   });
-  if (pendingMt5Commands[targetEnv].length > 50) {
-    pendingMt5Commands[targetEnv] = pendingMt5Commands[targetEnv].slice(-50);
-  }
+  return token;
 }
 
-function getAccount(env) {
-  const targetEnv = normalizeEnv(env || state.activeEnv || "demo");
-  if (!state.accounts || typeof state.accounts !== "object") {
-    state.accounts = {
-      demo: createDefaultAccountState("demo", 10),
-      real: createDefaultAccountState("real", 10),
+function getStore(accountId) {
+  const cleanId = normalizeAccountId(accountId);
+  return accountStores[cleanId] || accountStores.account1;
+}
+
+function getSubAccount(accountId, env = null) {
+  const store = getStore(accountId);
+  const root = store.state;
+  const targetEnv = normalizeEnv(env || root.activeEnv || "demo");
+
+  if (!root.accounts || typeof root.accounts !== "object") {
+    root.accounts = {
+      demo: createDefaultSubAccount(store.id, "demo", 100),
+      real: createDefaultSubAccount(store.id, "real", 100),
     };
   }
-  if (!state.accounts[targetEnv]) {
-    state.accounts[targetEnv] = createDefaultAccountState(targetEnv, 10);
+  if (!root.accounts[targetEnv]) {
+    root.accounts[targetEnv] = createDefaultSubAccount(store.id, targetEnv, 100);
   }
-  const acc = state.accounts[targetEnv];
+
+  const acc = root.accounts[targetEnv];
+  acc.accountId = store.id;
   acc.env = targetEnv;
   acc.broker = "exness";
   acc.symbol = FOCUSED_SYMBOL;
@@ -468,13 +503,15 @@ function getAccount(env) {
   acc.syncBalanceFromBroker = acc.syncBalanceFromBroker !== false;
   acc.usdPerPointPerLot = Number(acc.usdPerPointPerLot || XAU_SPEC.usdPerPointPerLot);
   acc.riskConfig = sanitizeRiskConfig(acc.riskConfig);
+
   if (!acc.balanceAnchor || typeof acc.balanceAnchor !== "object") {
     acc.balanceAnchor = {
       date: null,
-      balance: Number(acc.balance ?? 10),
+      balance: Number(acc.balance ?? 100),
       updatedAt: null,
     };
   }
+
   const spreadVal = Number(
     acc.currentSpreadPips ?? acc.spreadBySymbol?.[FOCUSED_SYMBOL] ?? XAU_SPEC.defaultSpreadPips
   );
@@ -484,20 +521,193 @@ function getAccount(env) {
   if (!acc.brokerAccount || typeof acc.brokerAccount !== "object") {
     acc.brokerAccount = {
       broker: "exness",
+      accountId: store.id,
       env: targetEnv,
       symbol: FOCUSED_SYMBOL,
-      balance: Number(acc.balance ?? 10),
-      equity: Number(acc.equity ?? acc.balance ?? 10),
+      balance: Number(acc.balance ?? 100),
+      equity: Number(acc.equity ?? acc.balance ?? 100),
       syncBalanceFromBroker: acc.syncBalanceFromBroker !== false,
       lastSyncAt: null,
     };
   }
+
   if (!Array.isArray(acc.openPositions)) acc.openPositions = [];
   if (!Array.isArray(acc.journal)) acc.journal = [];
   if (!Array.isArray(acc.archivedJournal)) acc.archivedJournal = [];
   return acc;
 }
 
+function isMt5Connected(accountId, envName = null, maxAgeMs = MT5_DISCONNECT_GRACE_MS) {
+  const store = getStore(accountId);
+  const symRecent = Date.now() - Number(store.lastMt5SymbolTickAt || 0) < maxAgeMs;
+  if (envName) {
+    const targetEnv = normalizeEnv(envName);
+    const hbRecent = Date.now() - Number(store.lastMt5HeartbeatAt[targetEnv] || 0) < maxAgeMs;
+    return symRecent || hbRecent;
+  }
+  const anyHbRecent =
+    Date.now() - Number(store.lastMt5HeartbeatAt.demo || 0) < maxAgeMs ||
+    Date.now() - Number(store.lastMt5HeartbeatAt.real || 0) < maxAgeMs;
+  return symRecent || anyHbRecent;
+}
+
+function isBridgeTokenValid(req, body = {}, accountId = "account1") {
+  const profile = ACCOUNT_PROFILES[normalizeAccountId(accountId)] || ACCOUNT_PROFILES.account1;
+  const requiredToken = profile.bridgeToken || MT5_BRIDGE_TOKEN;
+  if (!requiredToken) return true;
+  const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
+  return incomingToken === requiredToken;
+}
+
+function queueMt5Command(accountId, env, cmdObj) {
+  const store = getStore(accountId);
+  const targetEnv = normalizeEnv(env);
+  if (!Array.isArray(store.pendingMt5Commands[targetEnv])) {
+    store.pendingMt5Commands[targetEnv] = [];
+  }
+
+  if (String(cmdObj?.action || "").toUpperCase() === "MODIFY_SL") {
+    store.pendingMt5Commands[targetEnv] = store.pendingMt5Commands[targetEnv].filter((c) => {
+      if (String(c?.action || "").toUpperCase() !== "MODIFY_SL") return true;
+      const sameOrder = cmdObj.orderId && c.orderId === cmdObj.orderId;
+      const sameTicket = cmdObj.ticket && Number(c.ticket) === Number(cmdObj.ticket);
+      return !(sameOrder || sameTicket);
+    });
+  }
+
+  store.pendingMt5Commands[targetEnv].push({
+    id: `cmd_${store.id}_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+    accountId: store.id,
+    createdAt: new Date().toISOString(),
+    symbol: FOCUSED_SYMBOL,
+    brokerSymbol: XAU_SPEC.brokerSymbol,
+    timeframe: LOCKED_TF,
+    ...cmdObj,
+  });
+
+  if (store.pendingMt5Commands[targetEnv].length > 50) {
+    store.pendingMt5Commands[targetEnv] = store.pendingMt5Commands[targetEnv].slice(-50);
+  }
+}
+
+/* ================= PERSISTENCE DISK PER AKUN ================= */
+function writeAccountStateFileNow(accountId) {
+  const store = getStore(accountId);
+  store.lastDiskSaveAt = Date.now();
+  if (store.diskSaveTimer) {
+    clearTimeout(store.diskSaveTimer);
+    store.diskSaveTimer = null;
+  }
+  const filePath = getAccountStateFilePath(store.id);
+  try {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const payloadToSave = {
+      ...store.state,
+      marketSnapshot: {
+        price: marketFeed.price,
+        bars: marketFeed.bars,
+      },
+    };
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payloadToSave), "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    writeVpsLog("ERROR", "STATE_DISK", `[${store.id}] Gagal menyimpan state ke disk`, { error: err.message });
+  }
+}
+
+function saveStateToDisk(accountId, forceImmediate = false) {
+  const store = getStore(accountId);
+  if (forceImmediate) {
+    writeAccountStateFileNow(store.id);
+    return;
+  }
+  const elapsed = Date.now() - store.lastDiskSaveAt;
+  if (elapsed >= DISK_SAVE_THROTTLE_MS) {
+    writeAccountStateFileNow(store.id);
+    return;
+  }
+  if (!store.diskSaveTimer) {
+    store.diskSaveTimer = setTimeout(() => {
+      writeAccountStateFileNow(store.id);
+    }, Math.max(250, DISK_SAVE_THROTTLE_MS - elapsed));
+  }
+}
+
+function loadAccountStateFromDisk(accountId) {
+  const store = getStore(accountId);
+  const filePath = getAccountStateFilePath(store.id);
+  try {
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(raw);
+      const baseObj = parsed && typeof parsed.state === "object" && parsed.state !== null ? parsed.state : parsed;
+      const detectedEnv = normalizeEnv(baseObj.activeEnv || baseObj.brokerEnv || "demo");
+
+      const snapPrice = Number(baseObj.marketSnapshot?.price ?? baseObj.price ?? 0);
+      if (Number.isFinite(snapPrice) && snapPrice > 10 && marketFeed.price === XAU_SPEC.defaultPrice) {
+        marketFeed.price = Number(snapPrice.toFixed(2));
+      }
+      const snapBars = baseObj.marketSnapshot?.bars || baseObj.bars;
+      if (Array.isArray(snapBars) && snapBars.length >= 20 && !marketFeed.barsAreReal) {
+        marketFeed.bars = snapBars;
+      }
+
+      store.state = {
+        ...createDefaultAccountRootState(store.id),
+        ...baseObj,
+        accountId: store.id,
+        accountLabel: ACCOUNT_PROFILES[store.id].label,
+        timeframe: LOCKED_TF,
+        activeEnv: detectedEnv,
+        activeSymbol: FOCUSED_SYMBOL,
+        sessionConfig: {
+          ...createDefaultAccountRootState(store.id).sessionConfig,
+          ...(baseObj.sessionConfig || {}),
+        },
+        newsConfig: {
+          ...createDefaultAccountRootState(store.id).newsConfig,
+          ...(baseObj.newsConfig || {}),
+        },
+      };
+
+      getSubAccount(store.id, "demo");
+      getSubAccount(store.id, "real");
+
+      for (const envKey of ["demo", "real"]) {
+        const a = getSubAccount(store.id, envKey);
+        if (a.syncBalanceFromBroker !== false && a.brokerAccount && Number.isFinite(Number(a.brokerAccount.balance))) {
+          a.balance = Number(Number(a.brokerAccount.balance).toFixed(2));
+          a.equity = Number(Number(a.brokerAccount.equity ?? a.brokerAccount.balance).toFixed(2));
+          if (!Number.isFinite(Number(a.initialBalance)) || Number(a.initialBalance) <= 0) {
+            a.initialBalance = a.balance;
+          }
+        }
+        refreshOpenPositionsMetrics(a);
+      }
+
+      writeVpsLog("INFO", "STATE_DISK", `[${store.id.toUpperCase()}] State dimuat dari disk`, {
+        path: filePath,
+        activeEnv: store.state.activeEnv,
+        demoBalance: store.state.accounts.demo.balance,
+        realBalance: store.state.accounts.real.balance,
+      });
+    } else {
+      saveStateToDisk(store.id, true);
+      writeVpsLog("INFO", "STATE_DISK", `[${store.id.toUpperCase()}] File state baru dibuat`, { path: filePath });
+    }
+  } catch (err) {
+    writeVpsLog("ERROR", "STATE_DISK", `[${store.id.toUpperCase()}] Gagal memuat state, memakai default`, {
+      path: filePath,
+      error: err.message,
+    });
+  }
+}
+
+/* ================= HELPER JURNAL, BALANCE & METRIK ================= */
 function getCombinedJournal(acc, includeArchive = true) {
   const active = Array.isArray(acc.journal) ? acc.journal : [];
   const archived = includeArchive && Array.isArray(acc.archivedJournal) ? acc.archivedJournal : [];
@@ -509,6 +719,7 @@ function getCombinedJournal(acc, includeArchive = true) {
       byId.set(key, {
         ...item,
         id: key,
+        accountId: acc.accountId,
         pair: FOCUSED_SYMBOL,
         timeframe: LOCKED_TF,
       });
@@ -526,21 +737,16 @@ function getAvailableJournalDates(acc) {
   const dates = new Set();
   for (const item of all) {
     const d = String(item?.date || "").trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
-      dates.add(d);
-    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d)) dates.add(d);
   }
   return Array.from(dates).sort((a, b) => b.localeCompare(a));
 }
 
 function computeBalanceForDate(acc, targetDate) {
   const currentBal = Number(acc.balance ?? 0);
-  if (acc.syncBalanceFromBroker !== false) {
-    return Number(currentBal.toFixed(2));
-  }
-  if (!targetDate || targetDate === "ALL") {
-    return Number(currentBal.toFixed(2));
-  }
+  if (acc.syncBalanceFromBroker !== false) return Number(currentBal.toFixed(2));
+  if (!targetDate || targetDate === "ALL") return Number(currentBal.toFixed(2));
+
   const allTrades = getCombinedJournal(acc, true).filter(
     (t) => String(t.date || "") === targetDate && t.side !== "SKIP"
   );
@@ -552,17 +758,11 @@ function computeBalanceForDate(acc, targetDate) {
   return Number((anchorBal + dayNetUsd).toFixed(2));
 }
 
-function getCurrentPrice() {
-  const raw = state.price ?? state.prices?.[FOCUSED_SYMBOL] ?? XAU_SPEC.defaultPrice;
-  const p = Number(raw);
-  return Number.isFinite(p) && p > 10 ? p : XAU_SPEC.defaultPrice;
-}
-
 function getEffectiveClosePrice(acc, side, fallbackPrice) {
   const mid = Number(fallbackPrice);
   const spreadPoints = Number(acc?.currentSpreadPips ?? XAU_SPEC.defaultSpreadPips) / XAU_SPEC.pipsPerPoint;
-  const rawBid = Number(acc?.bid ?? state.bid ?? 0);
-  const rawAsk = Number(acc?.ask ?? state.ask ?? 0);
+  const rawBid = Number(acc?.bid ?? marketFeed.bid ?? 0);
+  const rawAsk = Number(acc?.ask ?? marketFeed.ask ?? 0);
   const sideUpper = String(side || "").toUpperCase();
 
   if (sideUpper === "BUY") {
@@ -580,40 +780,19 @@ function getEffectiveClosePrice(acc, side, fallbackPrice) {
   return mid;
 }
 
-function getSymbolBars() {
-  const existing = state.barsBySymbol?.[FOCUSED_SYMBOL] || state.bars;
-  const current = ensureBarsCurrentTime(existing, getCurrentPrice());
-  state.bars = current;
-  state.barsBySymbol = { [FOCUSED_SYMBOL]: current };
-  return current;
-}
-
-function getSymbolEval() {
-  const existing = state.evalBySymbol?.[FOCUSED_SYMBOL] || state.aiEvaluation;
-  const evalObj = {
-    ...createDefaultEvaluation(getCurrentPrice()),
-    ...(existing && typeof existing === "object" ? existing : {}),
-    symbol: FOCUSED_SYMBOL,
-    timeframe: LOCKED_TF,
-  };
-  state.aiEvaluation = evalObj;
-  state.evalBySymbol = { [FOCUSED_SYMBOL]: evalObj };
-  return evalObj;
-}
-
 function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
   const numBal = parseLooseNumber(incomingBalance, NaN);
   if (!Number.isFinite(numBal) || numBal < 0) return;
 
   const parsedEq = parseLooseNumber(incomingEquity, numBal);
   const numEq = Number.isFinite(parsedEq) ? parsedEq : numBal;
-
   const roundedBal = Number(numBal.toFixed(2));
   const roundedEq = Number(numEq.toFixed(2));
 
   acc.brokerAccount = {
     ...(acc.brokerAccount || {}),
     broker: "exness",
+    accountId: acc.accountId,
     env: acc.env,
     symbol: FOCUSED_SYMBOL,
     balance: roundedBal,
@@ -640,207 +819,7 @@ function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
   }
 }
 
-function writeStateFileNow() {
-  lastDiskSaveAt = Date.now();
-  if (diskSaveTimer) {
-    clearTimeout(diskSaveTimer);
-    diskSaveTimer = null;
-  }
-  try {
-    const dir = path.dirname(STATE_FILE_PATH);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    const tmpPath = `${STATE_FILE_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(state), "utf8");
-    fs.renameSync(tmpPath, STATE_FILE_PATH);
-  } catch (err) {
-    writeVpsLog("ERROR", "STATE_DISK", "Gagal menyimpan state ke disk", { error: err.message });
-  }
-}
-
-function saveStateToDisk(forceImmediate = false) {
-  if (forceImmediate) {
-    writeStateFileNow();
-    return;
-  }
-  const elapsed = Date.now() - lastDiskSaveAt;
-  if (elapsed >= DISK_SAVE_THROTTLE_MS) {
-    writeStateFileNow();
-    return;
-  }
-  if (!diskSaveTimer) {
-    diskSaveTimer = setTimeout(() => {
-      writeStateFileNow();
-    }, Math.max(250, DISK_SAVE_THROTTLE_MS - elapsed));
-  }
-}
-
-function normalizeLegacyTradeItem(item, fallbackEnv = "demo", idx = 0) {
-  if (!item || typeof item !== "object") return null;
-  const rawDate = String(item.date || item.closedDate || item.createdAt || "").trim();
-  const isoMatch = rawDate.match(/(\d{4}-\d{2}-\d{2})/);
-  const dateStr = isoMatch ? isoMatch[1] : getTodayIsoWib();
-  const timeMatch = rawDate.match(/(\d{2}:\d{2})/);
-  const timeStr = String(item.time || (timeMatch ? timeMatch[1] : getNowTimeWib())).slice(0, 5);
-
-  return {
-    id: String(item.id || item.ticket || `hist_${fallbackEnv}_${Date.now()}_${idx}`),
-    env: normalizeEnv(item.env || fallbackEnv),
-    pair: FOCUSED_SYMBOL,
-    leg: item.leg || "Single",
-    timeframe: LOCKED_TF,
-    side: String(item.side || item.action || item.type || "BUY").toUpperCase(),
-    lot: Number(item.lot ?? item.volume ?? 0.01),
-    entry: Number(item.entry ?? item.openPrice ?? item.price ?? XAU_SPEC.defaultPrice),
-    closePrice: Number(item.closePrice ?? item.exitPrice ?? item.entry ?? XAU_SPEC.defaultPrice),
-    slPips: Number(item.slPips ?? 10),
-    tpPips: Number(item.tpPips ?? 15),
-    pips: Number(item.pips ?? 0),
-    score: Number(item.score ?? item.aiScore ?? 75),
-    r: Number(item.r ?? item.rr ?? 0),
-    profitUsd: Number(item.profitUsd ?? item.profit ?? item.pnl ?? 0),
-    closeReason: item.closeReason || item.status || "HISTORY",
-    date: dateStr,
-    time: timeStr,
-    archived: Boolean(item.archived),
-  };
-}
-
-function extractLegacyJournalAndPositions(parsed) {
-  const root = parsed && typeof parsed.state === "object" && parsed.state !== null ? parsed.state : parsed;
-  const legacyTradeSources = [
-    root?.journal,
-    root?.archivedJournal,
-    root?.trades,
-    root?.history,
-    root?.closedTrades,
-    parsed?.journal,
-    parsed?.archivedJournal,
-    parsed?.trades,
-    parsed?.history,
-    parsed?.data?.journal,
-  ].filter(Array.isArray);
-
-  const legacyJournal = [];
-  for (const arr of legacyTradeSources) {
-    arr.forEach((item, idx) => {
-      const norm = normalizeLegacyTradeItem(item, "demo", idx);
-      if (norm) legacyJournal.push(norm);
-    });
-  }
-
-  const legacyOpenPosSources = [
-    root?.openPositions,
-    root?.positions,
-    parsed?.openPositions,
-    parsed?.positions,
-  ].filter(Array.isArray);
-
-  const legacyOpenPositions = legacyOpenPosSources.length > 0 ? legacyOpenPosSources[0] : [];
-
-  return { legacyJournal, legacyOpenPositions, root };
-}
-
-function loadStateFromDisk() {
-  try {
-    if (fs.existsSync(STATE_FILE_PATH)) {
-      const raw = fs.readFileSync(STATE_FILE_PATH, "utf8");
-      const parsed = JSON.parse(raw);
-      const { legacyJournal, legacyOpenPositions, root } = extractLegacyJournalAndPositions(parsed);
-
-      const baseObj = root && typeof root === "object" ? root : parsed;
-      const detectedEnv = normalizeEnv(
-        baseObj.activeEnv || baseObj.brokerEnv || parsed.activeEnv || parsed.brokerEnv || "demo"
-      );
-      const savedPrice = Number(
-        baseObj.price ?? baseObj.prices?.[FOCUSED_SYMBOL] ?? parsed.price ?? XAU_SPEC.defaultPrice
-      );
-      const cleanPrice = Number.isFinite(savedPrice) && savedPrice > 10 ? savedPrice : XAU_SPEC.defaultPrice;
-      const savedBars =
-        baseObj.barsBySymbol?.[FOCUSED_SYMBOL] || baseObj.bars || DEFAULT_STATE.bars;
-
-      state = {
-        ...JSON.parse(JSON.stringify(DEFAULT_STATE)),
-        ...baseObj,
-        timeframe: LOCKED_TF,
-        activeEnv: detectedEnv,
-        activeSymbol: FOCUSED_SYMBOL,
-        price: cleanPrice,
-        prices: { [FOCUSED_SYMBOL]: cleanPrice },
-        bars: savedBars,
-        barsBySymbol: { [FOCUSED_SYMBOL]: savedBars },
-        aiEvaluation: createDefaultEvaluation(cleanPrice),
-        evalBySymbol: { [FOCUSED_SYMBOL]: createDefaultEvaluation(cleanPrice) },
-        sessionConfig: {
-          ...DEFAULT_STATE.sessionConfig,
-          ...(baseObj.sessionConfig || parsed.sessionConfig || {}),
-        },
-        newsConfig: {
-          ...DEFAULT_STATE.newsConfig,
-          ...(baseObj.newsConfig || parsed.newsConfig || {}),
-        },
-      };
-
-      getAccount("demo");
-      getAccount("real");
-
-      if (legacyJournal.length > 0) {
-        const targetAcc = getAccount(detectedEnv);
-        if (!Array.isArray(targetAcc.journal) || targetAcc.journal.length === 0) {
-          targetAcc.journal = legacyJournal.filter((x) => !x.archived);
-        }
-        if (!Array.isArray(targetAcc.archivedJournal) || targetAcc.archivedJournal.length === 0) {
-          targetAcc.archivedJournal = legacyJournal.filter((x) => x.archived);
-        }
-      }
-
-      if (legacyOpenPositions.length > 0) {
-        const targetAcc = getAccount(detectedEnv);
-        if (!Array.isArray(targetAcc.openPositions) || targetAcc.openPositions.length === 0) {
-          targetAcc.openPositions = legacyOpenPositions;
-        }
-      }
-
-      for (const envKey of ["demo", "real"]) {
-        const a = getAccount(envKey);
-        if (a.syncBalanceFromBroker !== false && a.brokerAccount && Number.isFinite(Number(a.brokerAccount.balance))) {
-          a.balance = Number(Number(a.brokerAccount.balance).toFixed(2));
-          a.equity = Number(Number(a.brokerAccount.equity ?? a.brokerAccount.balance).toFixed(2));
-          const curInit = Number(a.initialBalance ?? 0);
-          if (!Number.isFinite(curInit) || curInit <= 0) {
-            a.initialBalance = a.balance;
-          }
-        }
-        refreshOpenPositionsMetrics(a);
-      }
-
-      getSymbolBars();
-      getSymbolEval();
-
-      writeVpsLog("INFO", "STATE_DISK", "State XAU/USD (M5) dimuat dari disk", {
-        path: STATE_FILE_PATH,
-        symbol: FOCUSED_SYMBOL,
-        timeframe: LOCKED_TF,
-        activeEnv: state.activeEnv,
-        price: state.price,
-        demoJournalCount: state.accounts.demo.journal.length,
-        demoArchivedCount: state.accounts.demo.archivedJournal.length,
-        demoInitialBalance: state.accounts.demo.initialBalance,
-        demoBalance: state.accounts.demo.balance,
-      });
-    } else {
-      saveStateToDisk(true);
-      writeVpsLog("INFO", "STATE_DISK", "File state baru dibuat untuk XAU/USD (M5)", { path: STATE_FILE_PATH });
-    }
-  } catch (err) {
-    writeVpsLog("ERROR", "STATE_DISK", "Gagal memuat state dari disk, memakai default", {
-      path: STATE_FILE_PATH,
-      error: err.message,
-    });
-  }
-}
-
+/* ================= ANALISA AI & SCALPING XAU/USD M5 ================= */
 function calcEma(values, period) {
   if (!Array.isArray(values) || values.length === 0) return 0;
   const k = 2 / (period + 1);
@@ -856,9 +835,7 @@ function evaluateM5ScalpSetup(bars, currentPrice) {
   const safeBars = Array.isArray(bars) ? bars : [];
   const price = Number(currentPrice);
   const closes = safeBars.map((b) => Number(b.close));
-  if (closes.length > 0) {
-    closes[closes.length - 1] = price;
-  }
+  if (closes.length > 0) closes[closes.length - 1] = price;
 
   const recentClosedBars = safeBars.slice(-12, -1);
   const lastClosed = safeBars[safeBars.length - 2] || safeBars[safeBars.length - 1] || {
@@ -977,6 +954,10 @@ function evaluateM5ScalpSetup(bars, currentPrice) {
   };
 }
 
+let lastGeminiCallAt = 0;
+let geminiInFlight = false;
+let geminiBackoffUntil = 0;
+
 function parseGeminiResponseJson(data) {
   const rawJsonText =
     data?.candidates?.[0]?.content?.parts?.[0]?.text ||
@@ -1011,12 +992,7 @@ async function requestGeminiModel(modelName, promptPayload) {
             },
           ],
         },
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: JSON.stringify(promptPayload) }],
-          },
-        ],
+        contents: [{ role: "user", parts: [{ text: JSON.stringify(promptPayload) }] }],
         generationConfig: {
           temperature: 0.15,
           responseMimeType: "application/json",
@@ -1043,10 +1019,7 @@ async function requestGeminiModel(modelName, promptPayload) {
 }
 
 async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
-  if (!GEMINI_API_KEY || typeof globalThis.fetch !== "function") {
-    return localEval;
-  }
-  if (Date.now() < geminiBackoffUntil) {
+  if (!GEMINI_API_KEY || typeof globalThis.fetch !== "function" || Date.now() < geminiBackoffUntil) {
     return localEval;
   }
 
@@ -1077,12 +1050,10 @@ async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
 
   try {
     let resp = await requestGeminiModel(GEMINI_MODEL, promptPayload);
-
     if (!resp.ok && (resp.status === 503 || resp.status === 429)) {
       await new Promise((r) => setTimeout(r, 700));
       resp = await requestGeminiModel(GEMINI_MODEL, promptPayload);
     }
-
     if (!resp.ok && GEMINI_FALLBACK_MODEL && GEMINI_FALLBACK_MODEL !== GEMINI_MODEL) {
       resp = await requestGeminiModel(GEMINI_FALLBACK_MODEL, promptPayload);
     }
@@ -1091,19 +1062,12 @@ async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
       if (resp.status === 503 || resp.status === 429) {
         geminiBackoffUntil = Date.now() + GEMINI_BACKOFF_MS;
       }
-      writeVpsLog("WARN", "GEMINI_AI", `HTTP ${resp.status} dari Gemini API, pakai evaluasi lokal`, {
-        model: GEMINI_MODEL,
-        backoffSec: resp.status === 503 || resp.status === 429 ? Math.round(GEMINI_BACKOFF_MS / 1000) : 0,
-        detail: String(resp.errText || "").slice(0, 180),
-      });
       return localEval;
     }
 
     geminiBackoffUntil = 0;
     const parsed = parseGeminiResponseJson(resp.data);
-    if (!parsed) {
-      return localEval;
-    }
+    if (!parsed) return localEval;
 
     const aiAction = String(parsed.action || "SKIP").toUpperCase();
     const cleanScore = Math.min(96, Math.max(0, Number(parsed.score ?? localEval.score ?? 50)));
@@ -1126,55 +1090,104 @@ async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
       engine: `GEMINI (${GEMINI_MODEL})`,
       reasons: reasonsList,
     };
-  } catch (err) {
-    writeVpsLog("WARN", "GEMINI_AI", `Gagal memanggil Gemini API (${err.message}), pakai evaluasi lokal`);
+  } catch {
     return localEval;
   }
 }
 
-function triggerWebAutoSignalIfNeeded(envName, evalObj) {
-  if (!SERVER_AUTO_OPEN) return;
-  if (!isMt5Connected(envName)) return;
+/* ================= EKSEKUSI, GUARD & MONITORING PER AKUN ================= */
+function getDailyStats(accountId, acc) {
+  const today = getTodayIsoWib();
+  const todayClosed = getCombinedJournal(acc, true).filter(
+    (j) => j.date === today && j.side !== "SKIP" && Number(j.r || 0) !== 0
+  );
+  const dailyR = todayClosed.reduce((accSum, t) => accSum + Number(t.r || 0), 0);
+  const dailyUsd = todayClosed.reduce((accSum, t) => accSum + Number(t.profitUsd || 0), 0);
+  const base = Number(acc.initialBalance || acc.balance || 100);
+  const dailyPct = base > 0 ? (dailyUsd / base) * 100 : 0;
 
-  const targetAcc = getAccount(envName);
-  if (!targetAcc.isAutoExec || targetAcc.isPaused) return;
-  if (targetAcc.openPositions.length > 0) return;
-  if (targetAcc.pendingAfterLoss && targetAcc.pendingAfterLoss.active) return;
-  if (Date.now() - Number(targetAcc.lastAutoSignalAt || 0) < 45000) return;
-  if (!evalObj || evalObj.decision !== "VALID" || Number(evalObj.score || 0) < MIN_AI_SCORE) return;
-
-  const guard = checkGuards(targetAcc);
-  if (guard.blocked) return;
-
-  targetAcc.lastAutoSignalAt = Date.now();
-  const entriesCount = Math.max(1, Number(targetAcc.riskConfig?.entriesPerSignal || 1));
-  openSignalPositions(envName, evalObj.side, evalObj.score, entriesCount, evalObj.engine || "WEB_SIGNAL");
+  let consecLosses = 0;
+  for (let i = 0; i < todayClosed.length; i++) {
+    if (Number(todayClosed[i].r || 0) < 0) consecLosses++;
+    else break;
+  }
+  return { dailyR, dailyPct, consecLosses };
 }
 
-function triggerGeminiEvaluationIfNeeded(envName, bars, cleanPrice, localEval) {
-  if (!GEMINI_API_KEY) return;
-  if (!isMt5Connected(envName)) return;
-  if (Date.now() < geminiBackoffUntil) return;
-  if (geminiInFlight) return;
-  if (Date.now() - lastGeminiCallAt < GEMINI_EVAL_COOLDOWN_MS) return;
-  if (localEval.score < MIN_AI_SCORE - 8) return;
+function getSessionStatusWib(accountId) {
+  const store = getStore(accountId);
+  const cfg = store.state.sessionConfig;
+  if (!cfg.enabled) return { ok: true, label: "24H Open" };
 
-  const acc = getAccount(envName);
-  if (!acc.isAutoExec || acc.isPaused || acc.openPositions.length > 0) return;
+  const wibTime = getNowTimeWib();
+  const [hh, mm] = wibTime.split(":").map(Number);
+  const nowMin = hh * 60 + mm;
 
-  geminiInFlight = true;
-  lastGeminiCallAt = Date.now();
+  const inAsia = cfg.asia && nowMin >= 6 * 60 && nowMin < 14 * 60;
+  const inLondon = cfg.london && nowMin >= 14 * 60 && nowMin < 22 * 60;
+  const inNy = cfg.newYork && (nowMin >= 19 * 60 || nowMin < 3 * 60);
 
-  evaluateWithGemini(bars, cleanPrice, localEval, acc.currentSpreadPips)
-    .then((aiEval) => {
-      state.aiEvaluation = aiEval;
-      state.evalBySymbol = { [FOCUSED_SYMBOL]: aiEval };
-      broadcastStateToClients(state.activeEnv, false);
-      triggerWebAutoSignalIfNeeded(envName, aiEval);
-    })
-    .finally(() => {
-      geminiInFlight = false;
-    });
+  const [sh, sm] = String(cfg.customStartWib || "00:00").split(":").map(Number);
+  const [eh, em] = String(cfg.customEndWib || "23:59").split(":").map(Number);
+  const startMin = sh * 60 + sm;
+  const endMin = eh * 60 + em;
+  const inCustom = startMin <= endMin ? nowMin >= startMin && nowMin <= endMin : nowMin >= startMin || nowMin <= endMin;
+
+  if (inLondon && inNy) return { ok: true, label: "London/NY" };
+  if (inLondon) return { ok: true, label: "London" };
+  if (inNy) return { ok: true, label: "New York" };
+  if (inAsia) return { ok: true, label: "Asia" };
+  if (inCustom) return { ok: true, label: "Custom WIB" };
+  return { ok: false, label: `Closed (${wibTime} WIB)` };
+}
+
+function checkGuards(accountId, acc) {
+  const store = getStore(accountId);
+  const rCfg = acc.riskConfig;
+  const sCfg = store.state.sessionConfig;
+  const { dailyR, dailyPct, consecLosses } = getDailyStats(accountId, acc);
+
+  if (rCfg.ddGuardEnabled) {
+    if (dailyR <= -Math.abs(Number(rCfg.maxDailyLossR || 3.0))) {
+      return { blocked: true, reason: `Daily Loss Limit (${dailyR.toFixed(2)}R)` };
+    }
+    if (dailyPct <= -Math.abs(Number(rCfg.maxDailyLossPct || 5.0))) {
+      return { blocked: true, reason: `Daily DD (${dailyPct.toFixed(2)}%)` };
+    }
+    if (consecLosses >= Number(rCfg.maxConsecLoss || 3)) {
+      return { blocked: true, reason: `Max SL Beruntun (${consecLosses}x SL)` };
+    }
+    if (acc.openPositions.length >= Number(rCfg.maxOpenTrades || 10)) {
+      return { blocked: true, reason: `Max Posisi Aktif (${acc.openPositions.length}/${rCfg.maxOpenTrades})` };
+    }
+  }
+
+  const spreadPips = Number(acc.currentSpreadPips ?? XAU_SPEC.defaultSpreadPips);
+  if (sCfg.spreadGuardEnabled && spreadPips > Number(sCfg.maxSpreadPips || XAU_SPEC.maxSpreadPips)) {
+    return { blocked: true, reason: `Spread XAU/USD Tinggi (${spreadPips}p > ${sCfg.maxSpreadPips}p)` };
+  }
+
+  const sess = getSessionStatusWib(accountId);
+  if (!sess.ok) {
+    return { blocked: true, reason: `Sesi Tutup (${sess.label})` };
+  }
+
+  return { blocked: false, reason: "" };
+}
+
+function computeLot(acc, slPips) {
+  const spec = XAU_SPEC;
+  const cfg = acc.riskConfig;
+  if (cfg.lotMode === "fixed_lot") {
+    return Number(Math.max(0.01, Number(cfg.fixedLot || 0.01)).toFixed(2));
+  }
+  const riskMoney = Number(acc.balance || 100) * (Number(cfg.riskPercent || 1.0) / 100);
+  const slPoints = Math.max(0.01, Number(slPips || spec.defaultSlPips) / spec.pipsPerPoint);
+  const ratePerPoint = Number(acc.usdPerPointPerLot || spec.usdPerPointPerLot);
+  const slUsdPerLot = Math.max(0.01, slPoints * ratePerPoint);
+  let lot = riskMoney / slUsdPerLot;
+  lot = Math.min(lot, Number(cfg.maxLot || 0.5));
+  return Number(Math.max(0.01, lot).toFixed(2));
 }
 
 function calcFloatingMetrics(acc, pos, currentPrice) {
@@ -1232,139 +1245,187 @@ function refreshOpenPositionsMetrics(acc, fallbackPrice = null) {
   }
 }
 
-function getDailyStats(acc) {
-  const today = getTodayIsoWib();
-  const todayClosed = getCombinedJournal(acc, true).filter(
-    (j) => j.date === today && j.side !== "SKIP" && Number(j.r || 0) !== 0
-  );
-  const dailyR = todayClosed.reduce((accSum, t) => accSum + Number(t.r || 0), 0);
-  const dailyUsd = todayClosed.reduce((accSum, t) => accSum + Number(t.profitUsd || 0), 0);
-  const base = Number(acc.initialBalance || acc.balance || 10);
-  const dailyPct = base > 0 ? (dailyUsd / base) * 100 : 0;
-
-  let consecLosses = 0;
-  for (let i = 0; i < todayClosed.length; i++) {
-    if (Number(todayClosed[i].r || 0) < 0) consecLosses++;
-    else break;
-  }
-  return { dailyR, dailyPct, consecLosses };
-}
-
-function getSessionStatusWib() {
-  const cfg = state.sessionConfig;
-  if (!cfg.enabled) return { ok: true, label: "24H Open" };
-
-  const wibTime = getNowTimeWib();
-  const [hh, mm] = wibTime.split(":").map(Number);
-  const nowMin = hh * 60 + mm;
-
-  const inAsia = cfg.asia && nowMin >= 6 * 60 && nowMin < 14 * 60;
-  const inLondon = cfg.london && nowMin >= 14 * 60 && nowMin < 22 * 60;
-  const inNy = cfg.newYork && (nowMin >= 19 * 60 || nowMin < 3 * 60);
-
-  const [sh, sm] = String(cfg.customStartWib || "00:00").split(":").map(Number);
-  const [eh, em] = String(cfg.customEndWib || "23:59").split(":").map(Number);
-  const startMin = sh * 60 + sm;
-  const endMin = eh * 60 + em;
-  const inCustom = startMin <= endMin ? nowMin >= startMin && nowMin <= endMin : nowMin >= startMin || nowMin <= endMin;
-
-  if (inLondon && inNy) return { ok: true, label: "London/NY" };
-  if (inLondon) return { ok: true, label: "London" };
-  if (inNy) return { ok: true, label: "New York" };
-  if (inAsia) return { ok: true, label: "Asia" };
-  if (inCustom) return { ok: true, label: "Custom WIB" };
-  return { ok: false, label: `Closed (${wibTime} WIB)` };
-}
-
-function checkGuards(acc) {
-  const rCfg = acc.riskConfig;
-  const sCfg = state.sessionConfig;
-  const { dailyR, dailyPct, consecLosses } = getDailyStats(acc);
-
-  if (rCfg.ddGuardEnabled) {
-    if (dailyR <= -Math.abs(Number(rCfg.maxDailyLossR || 3.0))) {
-      return { blocked: true, reason: `Daily Loss Limit (${dailyR.toFixed(2)}R)` };
-    }
-    if (dailyPct <= -Math.abs(Number(rCfg.maxDailyLossPct || 5.0))) {
-      return { blocked: true, reason: `Daily DD (${dailyPct.toFixed(2)}%)` };
-    }
-    if (consecLosses >= Number(rCfg.maxConsecLoss || 3)) {
-      return { blocked: true, reason: `Max SL Beruntun (${consecLosses}x SL)` };
-    }
-    if (acc.openPositions.length >= Number(rCfg.maxOpenTrades || 10)) {
-      return { blocked: true, reason: `Max Posisi Aktif (${acc.openPositions.length}/${rCfg.maxOpenTrades})` };
-    }
-  }
-
-  const spreadPips = Number(acc.currentSpreadPips ?? XAU_SPEC.defaultSpreadPips);
-  if (sCfg.spreadGuardEnabled && spreadPips > Number(sCfg.maxSpreadPips || XAU_SPEC.maxSpreadPips)) {
-    return { blocked: true, reason: `Spread XAU/USD Tinggi (${spreadPips}p > ${sCfg.maxSpreadPips}p)` };
-  }
-
-  const sess = getSessionStatusWib();
-  if (!sess.ok) {
-    return { blocked: true, reason: `Sesi Tutup (${sess.label})` };
-  }
-
-  return { blocked: false, reason: "" };
-}
-
-function computeLot(acc, slPips) {
-  const spec = XAU_SPEC;
-  const cfg = acc.riskConfig;
-  if (cfg.lotMode === "fixed_lot") {
-    return Number(Math.max(0.01, Number(cfg.fixedLot || 0.01)).toFixed(2));
-  }
-  const riskMoney = Number(acc.balance || 10) * (Number(cfg.riskPercent || 1.0) / 100);
-  const slPoints = Math.max(0.01, Number(slPips || spec.defaultSlPips) / spec.pipsPerPoint);
-  const ratePerPoint = Number(acc.usdPerPointPerLot || spec.usdPerPointPerLot);
-  const slUsdPerLot = Math.max(0.01, slPoints * ratePerPoint);
-  let lot = riskMoney / slUsdPerLot;
-  lot = Math.min(lot, Number(cfg.maxLot || 0.5));
-  return Number(Math.max(0.01, lot).toFixed(2));
-}
-
 function scheduleAfterLossReentry(acc, closedPos, closePrice, realizedUsd, realizedR) {
   const rCfg = sanitizeRiskConfig(acc.riskConfig);
-  if (!rCfg.lossReentryEnabled) return;
+  const po = rCfg.pendingAfterSl || {};
+  const enabled = Boolean(po.enabled || rCfg.pendingAfterSlEnabled || rCfg.lossReentryEnabled);
+
+  if (!enabled) return;
   if (!closedPos || closedPos.side === "SKIP") return;
   if (!(realizedUsd < 0 || realizedR < 0)) return;
 
-  const delaySec = Math.max(1, Number(rCfg.lossReentryDelaySec ?? 15));
-  const offsetPips = Math.max(0, Number(rCfg.lossReentryOffsetPips ?? 3.0));
-  const mode = rCfg.lossReentryMode === "pending_stop" ? "pending_stop" : "delayed_market";
-  const side = String(closedPos.side || "BUY").toUpperCase();
-  const slPips = Math.max(0.5, Number(rCfg.slPipsDefault || XAU_SPEC.defaultSlPips));
-  const lot = computeLot(acc, slPips);
+  const prevSide = String(closedPos.side || "BUY").toUpperCase();
+  const orderType = String(po.orderType || "reverse").toLowerCase();
+  let nextSide = prevSide;
+  if (orderType === "reverse") {
+    nextSide = prevSide === "BUY" ? "SELL" : "BUY";
+  } else if (orderType === "buy_stop") {
+    nextSide = "BUY";
+  } else if (orderType === "sell_stop") {
+    nextSide = "SELL";
+  }
+
+  const offsetPips = Math.max(0, Number(po.offsetPips ?? rCfg.lossReentryOffsetPips ?? 5.0));
+  const multiplier = Math.max(0.01, Number(po.lotMultiplier ?? 1.0));
+  const baseLot = Number(po.fixedLot || closedPos.lot || rCfg.fixedLot || 0.01);
+  const computedLot = Number(Math.min(Number(rCfg.maxLot || 0.5), Math.max(0.01, baseLot * multiplier)).toFixed(2));
+  const maxOrders = Math.max(1, Math.round(Number(po.maxOrders ?? 1)));
+  const expiryMinutes = Math.max(0, Math.round(Number(po.expiryMinutes ?? 30)));
   const refPx = Number(closePrice || getCurrentPrice());
+  const offsetPts = offsetPips / XAU_SPEC.pipsPerPoint;
+  const triggerPrice = Number(
+    (nextSide === "BUY" ? refPx + offsetPts : refPx - offsetPts).toFixed(2)
+  );
+
+  const slPips = Math.max(0.5, Number(rCfg.slPipsDefault || XAU_SPEC.defaultSlPips));
+  const tpPips = resolveTargetTpPips(rCfg, slPips);
+  const slDist = slPips / XAU_SPEC.pipsPerPoint;
+  const tpDist = tpPips / XAU_SPEC.pipsPerPoint;
+  const slPrice = Number((nextSide === "BUY" ? triggerPrice - slDist : triggerPrice + slDist).toFixed(2));
+  const tpPrice = Number((nextSide === "BUY" ? triggerPrice + tpDist : triggerPrice - tpDist).toFixed(2));
 
   acc.lastLossAt = Date.now();
-  acc.lastLossSide = side;
+  acc.lastLossSide = prevSide;
   acc.lastLossPrice = refPx;
   acc.pendingAfterLoss = {
-    id: `loss_re_${acc.env}_${Date.now()}`,
+    id: `pend_sl_${acc.accountId}_${acc.env}_${Date.now()}`,
     active: true,
-    mode,
-    side,
-    lot,
+    orderType,
+    side: nextSide,
+    lot: computedLot,
+    maxOrders,
+    expiryMinutes,
+    expiresAt: expiryMinutes > 0 ? Date.now() + expiryMinutes * 60000 : null,
     referencePrice: refPx,
     offsetPips,
-    executeAfterAt: Date.now() + delaySec * 1000,
+    triggerPrice,
     createdAt: new Date().toISOString(),
   };
 
+  if (isMt5Connected(acc.accountId, acc.env)) {
+    for (let i = 1; i <= maxOrders; i++) {
+      queueMt5Command(acc.accountId, acc.env, {
+        action: "PENDING_OPEN",
+        pendingType: nextSide === "BUY" ? "BUY_STOP" : "SELL_STOP",
+        side: nextSide,
+        symbol: FOCUSED_SYMBOL,
+        brokerSymbol: XAU_SPEC.brokerSymbol,
+        lot: computedLot,
+        triggerPrice,
+        slPips,
+        tpPips,
+        slPrice,
+        tpPrice,
+        expiryMinutes,
+        source: "PENDING_AFTER_SL",
+        orderId: `pend_sl_${acc.accountId}_${acc.env}_${Date.now()}_${i}`,
+      });
+    }
+  }
+
   writeVpsLog(
     "INFO",
-    "LOSS_REENTRY",
-    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Trade rugi terdeteksi, pending re-entry (${mode}) dijadwalkan dalam ${delaySec} detik`,
+    "PENDING_AFTER_SL",
+    `[${acc.accountId.toUpperCase()}][${acc.env.toUpperCase()}] Pending order setelah SL (${orderType} -> ${nextSide}) dibuat`,
+    { lot: computedLot, triggerPrice, offsetPips, maxOrders, expiryMinutes }
+  );
+}
+
+function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, reasonLabel) {
+  const spec = XAU_SPEC;
+  const lot = Number(pos.lot || 0.01);
+  const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || spec.defaultSlPips));
+  const slPoints = slPips / spec.pipsPerPoint;
+  const ratePerPoint = Number(pos.usdPerPointPerLot || acc.usdPerPointPerLot || spec.usdPerPointPerLot);
+  const slUsd = Math.max(0.01, slPoints * ratePerPoint * lot);
+  const roundedUsd = Number(realizedUsd.toFixed(2));
+  const realizedR = Number((roundedUsd / slUsd).toFixed(2));
+
+  if (acc.syncBalanceFromBroker === false) {
+    acc.balance = Number((Number(acc.balance) + roundedUsd).toFixed(2));
+    acc.equity = Number((Number(acc.equity ?? acc.balance) + roundedUsd).toFixed(2));
+  }
+
+  acc.journal.unshift({
+    id: pos.id,
+    accountId: acc.accountId,
+    ticket: pos.ticket || pos.mt5Ticket || null,
+    env: acc.env,
+    pair: FOCUSED_SYMBOL,
+    leg: pos.leg || "",
+    timeframe: LOCKED_TF,
+    side: pos.side,
+    lot,
+    entry: Number(pos.entry),
+    closePrice: Number(closePrice.toFixed(2)),
+    slPips,
+    tpPips: Number(pos.tpPips || resolveTargetTpPips(acc.riskConfig || {}, slPips)),
+    pips: Number(pips.toFixed(1)),
+    score: Number(pos.score || getSymbolEval().score || 75),
+    r: realizedR,
+    profitUsd: roundedUsd,
+    closeReason: reasonLabel,
+    date: getTodayIsoWib(),
+    time: getNowTimeWib(),
+    archived: false,
+  });
+
+  if (acc.journal.length > 500) {
+    const overflow = acc.journal.slice(500).map((item) => ({ ...item, archived: true }));
+    acc.archivedJournal = [...overflow, ...(acc.archivedJournal || [])].slice(0, 1500);
+    acc.journal = acc.journal.slice(0, 500);
+  }
+
+  scheduleAfterLossReentry(acc, pos, closePrice, roundedUsd, realizedR);
+
+  writeVpsLog(
+    roundedUsd >= 0 ? "INFO" : "WARN",
+    "CLOSE_POS",
+    `[${acc.accountId.toUpperCase()}][${acc.env.toUpperCase()}] Posisi ${pos.side} ${pos.id} ditutup (${reasonLabel})`,
     {
-      side,
-      lot,
-      delaySec,
-      offsetPips,
-      referencePrice: refPx,
+      entry: pos.entry,
+      closePrice: Number(closePrice.toFixed(2)),
+      pips: Number(pips.toFixed(1)),
+      profitUsd: roundedUsd,
+      r: realizedR,
+      balance: acc.balance,
     }
   );
+}
+
+function markPositionClosing(acc, pos, reasonLabel, targetClosePrice = null) {
+  if (!pos) return false;
+  const fallbackPx = Number.isFinite(Number(targetClosePrice)) ? Number(targetClosePrice) : getCurrentPrice();
+  const { pips, floatingUsd, floatingR, evalPrice } = calcFloatingMetrics(acc, pos, fallbackPx);
+  const alreadyClosing = pos.status === "CLOSING" || pos.lockStatus === "CLOSING";
+
+  pos.status = "CLOSING";
+  pos.lockStatus = "CLOSING";
+  pos.closeReason = reasonLabel || pos.closeReason || "CLOSE_REQUESTED";
+  pos.closingRequestedAt = pos.closingRequestedAt || Date.now();
+  pos.closingPriceEstimate = Number(evalPrice.toFixed(2));
+  pos.closingPipsEstimate = Number(pips.toFixed(1));
+  pos.closingUsdEstimate = Number(floatingUsd.toFixed(2));
+  pos.floatingUsd = Number(floatingUsd.toFixed(2));
+  pos.floatingR = Number(floatingR.toFixed(2));
+  pos.pair = FOCUSED_SYMBOL;
+  pos.timeframe = LOCKED_TF;
+
+  if (!alreadyClosing) {
+    queueMt5Command(acc.accountId, acc.env, {
+      action: "CLOSE",
+      orderId: pos.id,
+      ticket: pos.ticket || pos.mt5Ticket || null,
+      side: pos.side,
+      symbol: FOCUSED_SYMBOL,
+      brokerSymbol: XAU_SPEC.brokerSymbol,
+      lot: Number(pos.lot || 0.01),
+      reason: pos.closeReason,
+      targetUsd: Number(floatingUsd.toFixed(2)),
+    });
+  }
+
+  return !alreadyClosing;
 }
 
 function recordMt5OpenedPosition(acc, body = {}) {
@@ -1402,7 +1463,6 @@ function recordMt5OpenedPosition(acc, body = {}) {
       if (!existing.lockStatus || existing.lockStatus === "QUEUED") {
         existing.lockStatus = "ACTIVE";
       }
-      existing.source = String(body.source || existing.source || "MT5_WEB_SIGNAL");
       refreshOpenPositionsMetrics(acc);
       return existing;
     }
@@ -1410,21 +1470,14 @@ function recordMt5OpenedPosition(acc, body = {}) {
 
   const posId =
     incomingOrderId ||
-    (ticketStr ? `mt5_${acc.env}_${ticketStr}` : `pos_${acc.env}_XAUUSD_${Date.now()}`);
+    (ticketStr ? `mt5_${acc.accountId}_${acc.env}_${ticketStr}` : `pos_${acc.accountId}_${acc.env}_${Date.now()}`);
 
-  const exists = acc.openPositions.some(
+  const exists = acc.openPositions.find(
     (p) =>
       p &&
-      ((ticketStr && String(p.ticket || p.mt5Ticket || "") === ticketStr) ||
-        String(p.id) === posId)
+      ((ticketStr && String(p.ticket || p.mt5Ticket || "") === ticketStr) || String(p.id) === posId)
   );
-  if (exists) {
-    return acc.openPositions.find(
-      (p) =>
-        (ticketStr && String(p.ticket || p.mt5Ticket || "") === ticketStr) ||
-        String(p.id) === posId
-    );
-  }
+  if (exists) return exists;
 
   const currentPrice = getCurrentPrice();
   const entry = Number(body.openPrice ?? body.entry ?? body.price ?? currentPrice);
@@ -1446,6 +1499,7 @@ function recordMt5OpenedPosition(acc, body = {}) {
 
   const pos = {
     id: posId,
+    accountId: acc.accountId,
     ticket: ticketNum > 0 ? ticketNum : null,
     mt5Ticket: ticketNum > 0 ? ticketNum : null,
     env: acc.env,
@@ -1473,132 +1527,13 @@ function recordMt5OpenedPosition(acc, body = {}) {
   const initMetrics = calcFloatingMetrics(acc, pos, currentPrice);
   pos.floatingUsd = Number(initMetrics.floatingUsd.toFixed(2));
   pos.floatingR = Number(initMetrics.floatingR.toFixed(2));
-
   acc.openPositions.push(pos);
 
   if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
     applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
   }
 
-  writeVpsLog(
-    "INFO",
-    "MT5_OPEN",
-    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} terkonfirmasi terbuka di MT5`,
-    {
-      id: pos.id,
-      ticket: pos.ticket,
-      lot: pos.lot,
-      entry: pos.entry,
-      sl: pos.slCurrent,
-      tp: pos.tp,
-    }
-  );
-
   return pos;
-}
-
-function closeSinglePositionToJournal(acc, pos, closePrice, pips, realizedUsd, reasonLabel) {
-  const spec = XAU_SPEC;
-  const lot = Number(pos.lot || 0.01);
-  const slPips = Math.max(0.5, Number(pos.slPips || acc.riskConfig.slPipsDefault || spec.defaultSlPips));
-  const slPoints = slPips / spec.pipsPerPoint;
-  const ratePerPoint = Number(pos.usdPerPointPerLot || acc.usdPerPointPerLot || spec.usdPerPointPerLot);
-  const slUsd = Math.max(0.01, slPoints * ratePerPoint * lot);
-  const roundedUsd = Number(realizedUsd.toFixed(2));
-  const realizedR = Number((roundedUsd / slUsd).toFixed(2));
-
-  if (acc.syncBalanceFromBroker === false) {
-    acc.balance = Number((Number(acc.balance) + roundedUsd).toFixed(2));
-    acc.equity = Number((Number(acc.equity ?? acc.balance) + roundedUsd).toFixed(2));
-  }
-
-  acc.journal.unshift({
-    id: pos.id,
-    ticket: pos.ticket || pos.mt5Ticket || null,
-    env: acc.env,
-    pair: FOCUSED_SYMBOL,
-    leg: pos.leg || "",
-    timeframe: LOCKED_TF,
-    side: pos.side,
-    lot,
-    entry: Number(pos.entry),
-    closePrice: Number(closePrice.toFixed(2)),
-    slPips,
-    tpPips: Number(pos.tpPips || resolveTargetTpPips(acc.riskConfig || {}, slPips)),
-    pips: Number(pips.toFixed(1)),
-    score: Number(pos.score || getSymbolEval().score || 75),
-    r: realizedR,
-    profitUsd: roundedUsd,
-    closeReason: reasonLabel,
-    date: getTodayIsoWib(),
-    time: getNowTimeWib(),
-    archived: false,
-  });
-
-  if (acc.journal.length > 500) {
-    const overflow = acc.journal.slice(500).map((item) => ({ ...item, archived: true }));
-    acc.archivedJournal = [...overflow, ...(acc.archivedJournal || [])].slice(0, 1500);
-    acc.journal = acc.journal.slice(0, 500);
-  }
-
-  scheduleAfterLossReentry(acc, pos, closePrice, roundedUsd, realizedR);
-
-  writeVpsLog(
-    roundedUsd >= 0 ? "INFO" : "WARN",
-    "CLOSE_POS",
-    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} ${pos.leg || pos.id} ditutup (${reasonLabel})`,
-    {
-      id: pos.id,
-      ticket: pos.ticket || pos.mt5Ticket || null,
-      entry: pos.entry,
-      closePrice: Number(closePrice.toFixed(2)),
-      pips: Number(pips.toFixed(1)),
-      profitUsd: roundedUsd,
-      r: realizedR,
-      balance: acc.balance,
-    }
-  );
-}
-
-function markPositionClosing(acc, pos, reasonLabel, targetClosePrice = null) {
-  if (!pos) return false;
-  const fallbackPx = Number.isFinite(Number(targetClosePrice)) ? Number(targetClosePrice) : getCurrentPrice();
-  const { pips, floatingUsd, floatingR, evalPrice } = calcFloatingMetrics(acc, pos, fallbackPx);
-  const alreadyClosing = pos.status === "CLOSING" || pos.lockStatus === "CLOSING";
-
-  pos.status = "CLOSING";
-  pos.lockStatus = "CLOSING";
-  pos.closeReason = reasonLabel || pos.closeReason || "CLOSE_REQUESTED";
-  pos.closingRequestedAt = pos.closingRequestedAt || Date.now();
-  pos.closingPriceEstimate = Number(evalPrice.toFixed(2));
-  pos.closingPipsEstimate = Number(pips.toFixed(1));
-  pos.closingUsdEstimate = Number(floatingUsd.toFixed(2));
-  pos.floatingUsd = Number(floatingUsd.toFixed(2));
-  pos.floatingR = Number(floatingR.toFixed(2));
-  pos.pair = FOCUSED_SYMBOL;
-  pos.timeframe = LOCKED_TF;
-
-  if (!alreadyClosing) {
-    queueMt5Command(acc.env, {
-      action: "CLOSE",
-      orderId: pos.id,
-      ticket: pos.ticket || pos.mt5Ticket || null,
-      side: pos.side,
-      symbol: FOCUSED_SYMBOL,
-      brokerSymbol: XAU_SPEC.brokerSymbol,
-      lot: Number(pos.lot || 0.01),
-      reason: pos.closeReason,
-      targetUsd: Number(floatingUsd.toFixed(2)),
-    });
-    writeVpsLog(
-      "INFO",
-      "CLOSING_POS",
-      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Posisi ${pos.side} ${pos.id} berstatus CLOSING (perintah CLOSE dikirim ke MT5)`,
-      { reason: pos.closeReason, price: pos.closingPriceEstimate, estUsd: pos.closingUsdEstimate }
-    );
-  }
-
-  return !alreadyClosing;
 }
 
 function finalizeClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}) {
@@ -1627,7 +1562,7 @@ function finalizeClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}) {
     const ticketNum = Number(matcher.ticket || confirmPayload.closedTicket || confirmPayload.ticket || 0);
     const syntheticId =
       String(matcher.orderId || confirmPayload.closedOrderId || "").trim() ||
-      (ticketNum > 0 ? `mt5_${acc.env}_${ticketNum}` : `mt5_close_${acc.env}_${Date.now()}`);
+      (ticketNum > 0 ? `mt5_${acc.accountId}_${acc.env}_${ticketNum}` : `mt5_close_${acc.accountId}_${acc.env}_${Date.now()}`);
 
     const alreadyInJournal = (acc.journal || []).some(
       (j) =>
@@ -1639,6 +1574,7 @@ function finalizeClosedPositionFromMt5(acc, matcher = {}, confirmPayload = {}) {
     const fallbackSl = Number(confirmPayload.slPips || acc.riskConfig?.slPipsDefault || XAU_SPEC.defaultSlPips);
     const syntheticPos = {
       id: syntheticId,
+      accountId: acc.accountId,
       ticket: ticketNum > 0 ? ticketNum : null,
       env: acc.env,
       pair: FOCUSED_SYMBOL,
@@ -1741,38 +1677,12 @@ function syncMt5LivePositions(acc, body = {}) {
       if (rawPos.profit !== undefined && !Number.isNaN(Number(rawPos.profit))) {
         const mt5Usd = Number(Number(rawPos.profit).toFixed(2));
         existing.mt5ReportedUsd = mt5Usd;
-        if (existing.status !== "CLOSING") {
-          existing.floatingUsd = mt5Usd;
-        }
+        if (existing.status !== "CLOSING") existing.floatingUsd = mt5Usd;
         updated = true;
       }
       if (rawPos.sl !== undefined && !Number.isNaN(Number(rawPos.sl))) {
         const syncedSl = Number(Number(rawPos.sl).toFixed(2));
-        if (syncedSl > 0) {
-          const prevSl = Number(existing.slCurrent || 0);
-          const isStaleLowerSlAfterLock =
-            existing.lastLockedSl &&
-            Number(existing.lastLockedSl) > 0 &&
-            existing.lockStatus &&
-            String(existing.lockStatus).includes("LOCK") &&
-            ((existing.side === "BUY" && syncedSl < Number(existing.lastLockedSl) - 0.01) ||
-              (existing.side === "SELL" && syncedSl > Number(existing.lastLockedSl) + 0.01));
-
-          if (!isStaleLowerSlAfterLock) {
-            existing.slCurrent = syncedSl;
-            if (
-              (existing.side === "BUY" && syncedSl >= Number(existing.entry)) ||
-              (existing.side === "SELL" && syncedSl > 0 && syncedSl <= Number(existing.entry))
-            ) {
-              existing.lastLockedSl = syncedSl;
-              if (!String(existing.lockStatus || "").includes("LOCK")) {
-                existing.lockStatus = `LOCKED (${syncedSl.toFixed(2)})`;
-              }
-            }
-          } else if (prevSl <= 0) {
-            existing.slCurrent = syncedSl;
-          }
-        }
+        if (syncedSl > 0) existing.slCurrent = syncedSl;
       }
       if (rawPos.tp !== undefined && !Number.isNaN(Number(rawPos.tp))) {
         existing.tp = Number(Number(rawPos.tp).toFixed(2));
@@ -1800,89 +1710,13 @@ function syncMt5LivePositions(acc, body = {}) {
   return updated;
 }
 
-function processPendingAfterLoss(acc, currentPrice, cfg) {
-  const pLoss = acc.pendingAfterLoss;
-  if (!pLoss || !pLoss.active) return false;
-
-  if (!cfg.lossReentryEnabled) {
-    acc.pendingAfterLoss = null;
-    return true;
-  }
-
-  if (Date.now() < Number(pLoss.executeAfterAt || 0)) {
-    return false;
-  }
-
-  if (!isMt5Connected(acc.env) || !acc.isAutoExec || acc.isPaused) {
-    return false;
-  }
-
-  const guard = checkGuards(acc);
-  if (guard.blocked) {
-    acc.pendingAfterLoss = null;
-    writeVpsLog(
-      "WARN",
-      "LOSS_REENTRY",
-      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] Pending re-entry dibatalkan oleh guard: ${guard.reason}`
-    );
-    return true;
-  }
-
-  const spec = XAU_SPEC;
-  const side = String(pLoss.side || "BUY").toUpperCase();
-  const slPips = Math.max(0.5, Number(cfg.slPipsDefault || spec.defaultSlPips));
-  const tpPips = resolveTargetTpPips(cfg, slPips);
-  const lot = computeLot(acc, slPips);
-  const offsetPts = Math.max(0, Number(pLoss.offsetPips ?? 3.0)) / spec.pipsPerPoint;
-
-  acc.pendingAfterLoss = null;
-
-  if (pLoss.mode === "pending_stop") {
-    const triggerPrice = Number(
-      (side === "BUY" ? currentPrice + offsetPts : currentPrice - offsetPts).toFixed(2)
-    );
-    const slDist = slPips / spec.pipsPerPoint;
-    const tpDist = tpPips / spec.pipsPerPoint;
-    const slPrice = Number((side === "BUY" ? triggerPrice - slDist : triggerPrice + slDist).toFixed(2));
-    const tpPrice = Number((side === "BUY" ? triggerPrice + tpDist : triggerPrice - tpDist).toFixed(2));
-    const orderId = `pend_loss_${acc.env}_${Date.now()}`;
-
-    queueMt5Command(acc.env, {
-      action: "PENDING_OPEN",
-      pendingType: side === "BUY" ? "BUY_STOP" : "SELL_STOP",
-      side,
-      symbol: FOCUSED_SYMBOL,
-      brokerSymbol: spec.brokerSymbol,
-      lot,
-      triggerPrice,
-      slPips,
-      tpPips,
-      slPrice,
-      tpPrice,
-      source: "AFTER_LOSS_PENDING",
-      orderId,
-    });
-
-    writeVpsLog(
-      "INFO",
-      "LOSS_REENTRY",
-      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Perintah PENDING_OPEN (${side === "BUY" ? "BUY_STOP" : "SELL_STOP"}) dikirim ke MT5`,
-      { orderId, lot, triggerPrice, slPrice, tpPrice }
-    );
-    return true;
-  }
-
-  openSignalPositions(acc.env, side, null, 1, "AFTER_LOSS_DELAY");
-  return true;
-}
-
-function monitorAccountPositions(acc) {
+function monitorSubAccountPositions(acc) {
   if (!acc || !Array.isArray(acc.openPositions)) return false;
 
   const spec = XAU_SPEC;
   const currentPrice = getCurrentPrice();
   const cfg = sanitizeRiskConfig(acc.riskConfig);
-  const mt5Online = isMt5Connected(acc.env);
+  const mt5Online = isMt5Connected(acc.accountId, acc.env);
   const maxLossUsdPerPos = Number(cfg.maxLossUsdPerPos ?? 0);
   const quickCloseEnabled = Boolean(cfg.quickCloseEnabled);
   const quickCloseUsd = Number(cfg.quickCloseUsd ?? 0);
@@ -1890,7 +1724,12 @@ function monitorAccountPositions(acc) {
   const lockTriggerR = Math.max(0.05, Number(cfg.lockTriggerR ?? 0.6));
   const lockSecureR = Math.max(0.05, Number(cfg.lockSecureR ?? 0.3));
 
-  let changed = mt5Online ? processPendingAfterLoss(acc, currentPrice, cfg) : false;
+  let changed = false;
+  if (acc.pendingAfterLoss?.active && acc.pendingAfterLoss.expiresAt && Date.now() > acc.pendingAfterLoss.expiresAt) {
+    acc.pendingAfterLoss = null;
+    changed = true;
+  }
+
   const stillOpen = [];
 
   for (const pos of acc.openPositions) {
@@ -1978,7 +1817,7 @@ function monitorAccountPositions(acc) {
         pos.lockStatus = mt5Online ? lockLabel : `${lockLabel} (WAIT_MT5)`;
         changed = true;
 
-        queueMt5Command(acc.env, {
+        queueMt5Command(acc.accountId, acc.env, {
           action: "MODIFY_SL",
           orderId: pos.id,
           ticket: pos.ticket || pos.mt5Ticket || null,
@@ -1989,22 +1828,6 @@ function monitorAccountPositions(acc) {
           tp: Number(pos.tp || 0),
           lockStatus: lockLabel,
         });
-
-        writeVpsLog(
-          "INFO",
-          "PROFIT_LOCK",
-          `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] ProfitLock terpicu (+${floatingR.toFixed(2)}R >= +${lockTriggerR}R), perintah MODIFY_SL dikirim ke MT5`,
-          {
-            id: pos.id,
-            ticket: pos.ticket || pos.mt5Ticket || null,
-            side: sideUpper,
-            entry,
-            evalPrice,
-            newSl,
-            lockStatus: pos.lockStatus,
-            mt5Online,
-          }
-        );
       }
     } else if (!pos.lockStatus) {
       pos.lockStatus = pos.status === "PENDING_MT5" ? "QUEUED" : "ACTIVE";
@@ -2026,32 +1849,30 @@ function monitorAccountPositions(acc) {
 }
 
 function monitorAllAccountsPositions() {
-  const dChanged = monitorAccountPositions(getAccount("demo"));
-  const rChanged = monitorAccountPositions(getAccount("real"));
-  if (dChanged || rChanged) {
-    saveStateToDisk(true);
+  for (const accountId of ACCOUNT_SLOTS) {
+    const dChanged = monitorSubAccountPositions(getSubAccount(accountId, "demo"));
+    const rChanged = monitorSubAccountPositions(getSubAccount(accountId, "real"));
+    if (dChanged || rChanged) {
+      saveStateToDisk(accountId, true);
+    }
   }
 }
 
-async function openSignalPositions(env, side, scoreOverride = null, customEntries = null, sourceMode = "WEB_SIGNAL") {
-  const acc = getAccount(env);
+async function openSignalPositions(accountId, env, side, scoreOverride = null, customEntries = null, sourceMode = "WEB_SIGNAL") {
+  const cleanAccountId = normalizeAccountId(accountId);
+  const acc = getSubAccount(cleanAccountId, env);
   const spec = XAU_SPEC;
   const evalObj = getSymbolEval();
   const entryPrice = getCurrentPrice();
 
-  if (sourceMode !== "MANUAL" && !isMt5Connected(acc.env)) {
-    writeVpsLog(
-      "WARN",
-      "MT5_OFFLINE_BLOCK",
-      `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Auto-open ${side} dihentikan karena koneksi Exness Bridge MT5 terputus`,
-      { mode: sourceMode }
-    );
-    return { ok: false, blocked: true, reason: "Koneksi Exness Bridge MT5 terputus" };
+  if (sourceMode !== "MANUAL" && !isMt5Connected(cleanAccountId, acc.env)) {
+    return { ok: false, blocked: true, reason: `Koneksi Exness Bridge MT5 (${cleanAccountId.toUpperCase()}) terputus` };
   }
 
   if (side === "SKIP") {
     acc.journal.unshift({
-      id: `skip_${Date.now()}`,
+      id: `skip_${cleanAccountId}_${Date.now()}`,
+      accountId: cleanAccountId,
       env: acc.env,
       pair: FOCUSED_SYMBOL,
       timeframe: LOCKED_TF,
@@ -2068,13 +1889,13 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
       time: getNowTimeWib(),
       archived: false,
     });
-    saveStateToDisk(true);
+    saveStateToDisk(cleanAccountId, true);
     return { ok: true, opened: 0 };
   }
 
-  const guard = checkGuards(acc);
+  const guard = checkGuards(cleanAccountId, acc);
   if (guard.blocked) {
-    writeVpsLog("WARN", "GUARD_BLOCK", `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Entry ${side} ditahan: ${guard.reason}`, { mode: sourceMode });
+    writeVpsLog("WARN", "GUARD_BLOCK", `[${cleanAccountId.toUpperCase()}][${acc.env.toUpperCase()}] Entry ${side} ditahan: ${guard.reason}`);
     return { ok: false, blocked: true, reason: guard.reason };
   }
 
@@ -2101,8 +1922,8 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
 
   const created = [];
   for (let i = 1; i <= entriesCount; i++) {
-    const orderId = `cmd_${acc.env}_XAUUSD_${Date.now()}_${i}_${Math.floor(Math.random() * 1000)}`;
-    queueMt5Command(acc.env, {
+    const orderId = `cmd_${cleanAccountId}_${acc.env}_XAUUSD_${Date.now()}_${i}_${Math.floor(Math.random() * 1000)}`;
+    queueMt5Command(cleanAccountId, acc.env, {
       action: "OPEN",
       side,
       symbol: FOCUSED_SYMBOL,
@@ -2119,6 +1940,7 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
 
     const newPos = {
       id: orderId,
+      accountId: cleanAccountId,
       ticket: null,
       mt5Ticket: null,
       env: acc.env,
@@ -2148,19 +1970,67 @@ async function openSignalPositions(env, side, scoreOverride = null, customEntrie
     newPos.floatingR = Number(metrics.floatingR.toFixed(2));
 
     acc.openPositions.push(newPos);
-
     created.push({ id: orderId, side, lot, slPips, tpPips, slPrice: estSlPrice, tpPrice: estTpPrice });
   }
 
-  saveStateToDisk(true);
-  broadcastStateToClients(acc.env, true);
+  saveStateToDisk(cleanAccountId, true);
+  broadcastStateToClients(cleanAccountId, acc.env, true);
   writeVpsLog(
     "INFO",
     "OPEN_CMD",
-    `[${acc.env.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] Sinyal ${side} dikirim ke antrean MT5 (${sourceMode})`,
+    `[${cleanAccountId.toUpperCase()}][${acc.env.toUpperCase()}] Sinyal ${side} dikirim ke antrean MT5 (${sourceMode})`,
     { lot, slPips, tpPips, slPrice: estSlPrice, tpPrice: estTpPrice, score }
   );
   return { ok: true, opened: created.length, positions: created };
+}
+
+function triggerWebAutoSignalIfNeeded(accountId, envName, evalObj) {
+  if (!SERVER_AUTO_OPEN) return;
+  if (!isMt5Connected(accountId, envName)) return;
+
+  const targetAcc = getSubAccount(accountId, envName);
+  if (!targetAcc.isAutoExec || targetAcc.isPaused) return;
+  if (targetAcc.openPositions.length > 0) return;
+  if (targetAcc.pendingAfterLoss && targetAcc.pendingAfterLoss.active) return;
+  if (Date.now() - Number(targetAcc.lastAutoSignalAt || 0) < 45000) return;
+  if (!evalObj || evalObj.decision !== "VALID" || Number(evalObj.score || 0) < MIN_AI_SCORE) return;
+
+  const guard = checkGuards(accountId, targetAcc);
+  if (guard.blocked) return;
+
+  targetAcc.lastAutoSignalAt = Date.now();
+  const entriesCount = Math.max(1, Number(targetAcc.riskConfig?.entriesPerSignal || 1));
+  openSignalPositions(accountId, envName, evalObj.side, evalObj.score, entriesCount, evalObj.engine || "WEB_SIGNAL");
+}
+
+function triggerGeminiEvaluationIfNeeded(bars, cleanPrice, localEval) {
+  if (!GEMINI_API_KEY || Date.now() < geminiBackoffUntil || geminiInFlight) return;
+  if (Date.now() - lastGeminiCallAt < GEMINI_EVAL_COOLDOWN_MS) return;
+  if (localEval.score < MIN_AI_SCORE - 8) return;
+
+  let anyConnected = false;
+  for (const accountId of ACCOUNT_SLOTS) {
+    if (isMt5Connected(accountId)) anyConnected = true;
+  }
+  if (!anyConnected) return;
+
+  geminiInFlight = true;
+  lastGeminiCallAt = Date.now();
+
+  const refSpread = getSubAccount("account1", "demo").currentSpreadPips;
+  evaluateWithGemini(bars, cleanPrice, localEval, refSpread)
+    .then((aiEval) => {
+      marketFeed.aiEvaluation = aiEval;
+      for (const accountId of ACCOUNT_SLOTS) {
+        broadcastStateToClients(accountId, null, false);
+        for (const envName of ["demo", "real"]) {
+          triggerWebAutoSignalIfNeeded(accountId, envName, aiEval);
+        }
+      }
+    })
+    .finally(() => {
+      geminiInFlight = false;
+    });
 }
 
 function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", quoteMeta = {}) {
@@ -2170,26 +2040,26 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", quoteMeta = {
   const bars = getSymbolBars();
   const prevPrice = getCurrentPrice();
   const cleanPrice = Number(numericPrice.toFixed(2));
-  state.price = cleanPrice;
-  state.prices = { [FOCUSED_SYMBOL]: cleanPrice };
+  marketFeed.price = cleanPrice;
+
   if (quoteMeta.bid !== undefined && Number(quoteMeta.bid) > 10) {
-    state.bid = Number(Number(quoteMeta.bid).toFixed(2));
+    marketFeed.bid = Number(Number(quoteMeta.bid).toFixed(2));
   }
   if (quoteMeta.ask !== undefined && Number(quoteMeta.ask) > 10) {
-    state.ask = Number(Number(quoteMeta.ask).toFixed(2));
+    marketFeed.ask = Number(Number(quoteMeta.ask).toFixed(2));
   }
-  if (quoteMeta.env) {
-    const qAcc = getAccount(quoteMeta.env);
-    if (state.bid !== null) qAcc.bid = state.bid;
-    if (state.ask !== null) qAcc.ask = state.ask;
+  if (quoteMeta.accountId && quoteMeta.env) {
+    const qAcc = getSubAccount(quoteMeta.accountId, quoteMeta.env);
+    if (marketFeed.bid !== null) qAcc.bid = marketFeed.bid;
+    if (marketFeed.ask !== null) qAcc.ask = marketFeed.ask;
     if (Number(quoteMeta.usdPerPointPerLot) > 0) {
       qAcc.usdPerPointPerLot = Number(quoteMeta.usdPerPointPerLot);
     }
   }
-  liveFeedSource = sourceName;
 
+  marketFeed.liveFeedSource = sourceName;
   if (sourceName !== "SIMULATION" && sourceName !== "MICRO_TICK") {
-    lastExternalLiveAt = Date.now();
+    marketFeed.lastExternalLiveAt = Date.now();
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
@@ -2218,32 +2088,40 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", quoteMeta = {
       ? { ...currentStoredEval, price: cleanPrice }
       : localEval;
 
-  state.aiEvaluation = evalM5;
-  state.evalBySymbol = { [FOCUSED_SYMBOL]: evalM5 };
+  marketFeed.aiEvaluation = evalM5;
 
   if (GEMINI_API_KEY && SERVER_AUTO_OPEN) {
-    for (const envName of ["demo", "real"]) {
-      triggerGeminiEvaluationIfNeeded(envName, bars, cleanPrice, localEval);
-    }
+    triggerGeminiEvaluationIfNeeded(bars, cleanPrice, localEval);
   } else if (SERVER_AUTO_OPEN) {
-    for (const envName of ["demo", "real"]) {
-      triggerWebAutoSignalIfNeeded(envName, evalM5);
+    for (const accountId of ACCOUNT_SLOTS) {
+      for (const envName of ["demo", "real"]) {
+        triggerWebAutoSignalIfNeeded(accountId, envName, evalM5);
+      }
     }
   }
 
   monitorAllAccountsPositions();
-  refreshOpenPositionsMetrics(getAccount("demo"), cleanPrice);
-  refreshOpenPositionsMetrics(getAccount("real"), cleanPrice);
-  saveStateToDisk(false);
-  broadcastStateToClients(state.activeEnv, false);
+
+  for (const accountId of ACCOUNT_SLOTS) {
+    refreshOpenPositionsMetrics(getSubAccount(accountId, "demo"), cleanPrice);
+    refreshOpenPositionsMetrics(getSubAccount(accountId, "real"), cleanPrice);
+    saveStateToDisk(accountId, false);
+    broadcastStateToClients(accountId, null, false);
+  }
+}
+
+/* ================= LIVE PRICE FEED (FINNHUB + TICK LOOP) ================= */
+let priceWs = null;
+let wsReconnectTimer = null;
+let isShuttingDown = false;
+
+function hasAnyMt5Connected(maxAgeMs = 10000) {
+  return ACCOUNT_SLOTS.some((id) => isMt5Connected(id, null, maxAgeMs));
 }
 
 function connectRealtimePriceWebSocket() {
   if (!LIVE_PRICE_API_KEY || isShuttingDown) return;
-  if (typeof globalThis.WebSocket !== "function") {
-    writeVpsLog("WARN", "PRICE_WS", "Native WebSocket tidak tersedia di runtime ini, mengandalkan MT5 feed");
-    return;
-  }
+  if (typeof globalThis.WebSocket !== "function") return;
 
   if (priceWs) {
     try { priceWs.close(); } catch {}
@@ -2252,23 +2130,14 @@ function connectRealtimePriceWebSocket() {
 
   const wsUrl = `wss://ws.finnhub.io?token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
   const fhXau = XAU_SPEC.finnhubSymbol;
-
-  writeVpsLog("INFO", "PRICE_WS", `Menghubungkan ke Finnhub Real-Time WebSocket (${fhXau})...`);
-
   const ws = new globalThis.WebSocket(wsUrl);
   priceWs = ws;
 
   ws.addEventListener("open", () => {
-    writeVpsLog("INFO", "PRICE_WS", `WebSocket terhubung, subscribe ${fhXau}...`);
-    try {
-      ws.send(JSON.stringify({ type: "subscribe", symbol: fhXau }));
-    } catch {}
+    try { ws.send(JSON.stringify({ type: "subscribe", symbol: fhXau })); } catch {}
   });
 
   ws.addEventListener("message", (event) => {
-    const activeAcc = getAccount(state.activeEnv);
-    if (activeAcc.isPaused || !isMt5Connected(activeAcc.env)) return;
-
     try {
       const rawText = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
       const msg = JSON.parse(rawText);
@@ -2283,34 +2152,25 @@ function connectRealtimePriceWebSocket() {
             }
           }
         }
-        if (latest && Date.now() - lastMt5SymbolTickAt >= 10000) {
-          lastWsTickAt = Date.now();
+        if (latest && !hasAnyMt5Connected(10000)) {
+          marketFeed.lastWsTickAt = Date.now();
           applyIncomingPrice(latest.price, "FINNHUB_WS");
         }
       }
-    } catch (err) {
-      writeVpsLog("ERROR", "PRICE_WS", "Gagal parse pesan WebSocket harga", { error: err.message });
-    }
+    } catch {}
   });
 
-  ws.addEventListener("close", (event) => {
+  ws.addEventListener("close", () => {
     if (!isShuttingDown) {
-      writeVpsLog("WARN", "PRICE_WS", `WebSocket tertutup (${event?.code || 0}), reconnect dalam 2 detik`);
       wsReconnectTimer = setTimeout(connectRealtimePriceWebSocket, 2000);
     }
-  });
-
-  ws.addEventListener("error", () => {
-    writeVpsLog("WARN", "PRICE_WS", "Koneksi WebSocket menemui kendala");
   });
 }
 
 async function fetchRealtimeRestBackup() {
   if (!LIVE_PRICE_API_KEY) return;
-  const activeAcc = getAccount(state.activeEnv);
-  if (activeAcc.isPaused || !isMt5Connected(activeAcc.env)) return;
-  if (Date.now() - lastMt5SymbolTickAt < 10000) return;
-  if (Date.now() - lastWsTickAt < 1500) return;
+  if (hasAnyMt5Connected(10000)) return;
+  if (Date.now() - marketFeed.lastWsTickAt < 1500) return;
 
   try {
     const endpoint = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(XAU_SPEC.finnhubSymbol)}&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
@@ -2318,57 +2178,71 @@ async function fetchRealtimeRestBackup() {
     if (!res.ok) return;
     const data = await res.json();
     const rawPrice = data?.c;
-
     if (rawPrice !== undefined && Number(rawPrice) > 0 && !Number.isNaN(Number(rawPrice))) {
       applyIncomingPrice(Number(rawPrice), "FINNHUB_REST");
     }
-  } catch (err) {
-    writeVpsLog("ERROR", "PRICE_REST", "Gagal mengambil harga REST XAU/USD", { error: err.message });
-  }
+  } catch {}
 }
 
 function advanceMarketTick() {
-  const activeAcc = getAccount(state.activeEnv);
-  if (activeAcc.isPaused) return;
-
-  if (!isMt5Connected(activeAcc.env)) {
-    liveFeedSource = "MT5_DISCONNECTED";
-    refreshOpenPositionsMetrics(getAccount("demo"));
-    refreshOpenPositionsMetrics(getAccount("real"));
-    return;
-  }
-
-  const spec = XAU_SPEC;
-  const mt5SymRecent = Date.now() - lastMt5SymbolTickAt < 10000;
-  const mt5Recent = Date.now() - (lastMt5HeartbeatAt[activeAcc.env] || 0) < 10000;
-  const freshExternalTick = Date.now() - lastExternalLiveAt < 4000;
-
-  if (!mt5SymRecent && !mt5Recent && !freshExternalTick && LIVE_PRICE_API_KEY) {
-    const prevPrice = getCurrentPrice();
-    const microStep = Math.sin(Date.now() / 1600) * (spec.simStep * 0.6) + (Math.random() - 0.5) * spec.simStep;
-    const nextPrice = Number(Math.max(10, prevPrice + microStep).toFixed(2));
-    applyIncomingPrice(nextPrice, "MICRO_TICK");
+  for (const accountId of ACCOUNT_SLOTS) {
+    refreshOpenPositionsMetrics(getSubAccount(accountId, "demo"));
+    refreshOpenPositionsMetrics(getSubAccount(accountId, "real"));
   }
   monitorAllAccountsPositions();
 }
 
-function resolveRequestEnv(req, parsedUrl, body = null) {
+/* ================= RESOLVER IDENTITAS AKUN & PAYLOAD RESPONSE ================= */
+function resolveRequestAccountId(req, parsedUrl, body = null) {
+  const authHeader = String(req.headers["authorization"] || "").trim();
+  if (authHeader.toLowerCase().startsWith("bearer ")) {
+    const token = authHeader.slice(7).trim();
+    const sess = activeAuthTokens.get(token);
+    if (sess?.accountId) return sess.accountId;
+  }
+
+  const queryToken = parsedUrl?.searchParams?.get("token");
+  if (queryToken && activeAuthTokens.has(queryToken)) {
+    return activeAuthTokens.get(queryToken).accountId;
+  }
+
+  const explicit =
+    body?.accountId ||
+    body?.account ||
+    parsedUrl?.searchParams?.get("accountId") ||
+    parsedUrl?.searchParams?.get("account") ||
+    req.headers["x-account-id"];
+
+  if (explicit) return normalizeAccountId(explicit);
+
+  const byEmail = findAccountIdByEmail(body?.email || req.headers["x-user-email"]);
+  if (byEmail) return byEmail;
+
+  return "account1";
+}
+
+function resolveRequestEnv(accountId, req, parsedUrl, body = null) {
+  const store = getStore(accountId);
   const candidate =
     body?.env ||
     body?.accountEnv ||
-    parsedUrl.searchParams.get("env") ||
+    parsedUrl?.searchParams?.get("env") ||
     req.headers["x-account-env"] ||
-    state.activeEnv ||
+    store.state.activeEnv ||
     "demo";
   return normalizeEnv(candidate);
 }
 
-function buildStateResponsePayload(env, tf = "5", options = {}) {
-  const targetEnv = normalizeEnv(env);
+function buildStateResponsePayload(accountId, env, options = {}) {
+  const cleanAccountId = normalizeAccountId(accountId);
+  const store = getStore(cleanAccountId);
+  const profile = ACCOUNT_PROFILES[cleanAccountId] || ACCOUNT_PROFILES.account1;
+  const targetEnv = normalizeEnv(env || store.state.activeEnv || "demo");
   const spec = XAU_SPEC;
-  const acc = getAccount(targetEnv);
+  const acc = getSubAccount(cleanAccountId, targetEnv);
   refreshOpenPositionsMetrics(acc);
-  const sess = getSessionStatusWib();
+
+  const sess = getSessionStatusWib(cleanAccountId);
   const currentPrice = getCurrentPrice();
   const bars = getSymbolBars();
   const aiEvaluation = getSymbolEval();
@@ -2390,24 +2264,27 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
   const netProfitUsd = Number((actualBalance - modalAwal).toFixed(2));
   const roiPercent = modalAwal > 0 ? Number(((netProfitUsd / modalAwal) * 100).toFixed(2)) : 0;
 
-  const mt5Connected = isMt5Connected(targetEnv, MT5_DISCONNECT_GRACE_MS);
+  const mt5Connected = isMt5Connected(cleanAccountId, targetEnv, MT5_DISCONNECT_GRACE_MS);
   const isLiveFeedActive =
-    mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - lastExternalLiveAt < 15000);
+    mt5Connected || (Boolean(LIVE_PRICE_API_KEY) && Date.now() - marketFeed.lastExternalLiveAt < 15000);
 
   const pLoss = acc.pendingAfterLoss && acc.pendingAfterLoss.active ? acc.pendingAfterLoss : null;
 
   const flatState = {
+    accountId: cleanAccountId,
+    accountLabel: profile.label,
+    accountEmail: profile.email,
     broker: "exness",
     timeframe: LOCKED_TF,
     brokerEnv: targetEnv,
-    activeEnv: state.activeEnv,
+    activeEnv: store.state.activeEnv,
     symbol: FOCUSED_SYMBOL,
     activeSymbol: FOCUSED_SYMBOL,
     availableSymbols: [FOCUSED_SYMBOL],
     symbolSpec: spec,
     price: currentPrice,
-    bid: acc.bid ?? state.bid ?? null,
-    ask: acc.ask ?? state.ask ?? null,
+    bid: acc.bid ?? marketFeed.bid ?? null,
+    ask: acc.ask ?? marketFeed.ask ?? null,
     prices: { [FOCUSED_SYMBOL]: currentPrice },
     executionMode: EXECUTION_MODE,
     aiEngine: GEMINI_API_KEY ? `GEMINI (${GEMINI_MODEL})` : "LOCAL_HEURISTIC",
@@ -2427,8 +2304,9 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
     currentSpreadPips,
     brokerAccount: acc.brokerAccount,
     riskConfig: acc.riskConfig,
-    sessionConfig: state.sessionConfig,
-    newsConfig: state.newsConfig,
+    pendingAfterSlConfig: acc.riskConfig.pendingAfterSl,
+    sessionConfig: store.state.sessionConfig,
+    newsConfig: store.state.newsConfig,
     pendingAfterLoss: pLoss,
     aiEvaluation,
     openPositions: acc.openPositions,
@@ -2439,6 +2317,8 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
   return {
     ok: true,
     type: "state",
+    accountId: cleanAccountId,
+    accountLabel: profile.label,
     tf: "5",
     timeframe: LOCKED_TF,
     broker: "exness",
@@ -2448,10 +2328,10 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
     symbolSpec: spec,
     mt5Connected,
     liveFeedActive: isLiveFeedActive,
-    liveFeedSource: mt5Connected ? liveFeedSource : "MT5_DISCONNECTED",
+    liveFeedSource: mt5Connected ? marketFeed.liveFeedSource : "MT5_DISCONNECTED",
     livePrice: currentPrice,
-    bid: acc.bid ?? state.bid ?? null,
-    ask: acc.ask ?? state.ask ?? null,
+    bid: acc.bid ?? marketFeed.bid ?? null,
+    ask: acc.ask ?? marketFeed.ask ?? null,
     initialBalance: modalAwal,
     balance: displayedBalance,
     actualBalance,
@@ -2462,7 +2342,7 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
     marketCondition: {
       bias: aiEvaluation?.side === "SELL" ? "M5 Bearish / Sell" : "M5 Bullish / Buy",
       session: sess.label,
-      newsStatus: state.newsConfig?.enabled ? "GUARD ON" : "NONE",
+      newsStatus: store.state.newsConfig?.enabled ? "GUARD ON" : "NONE",
     },
     bars,
     state: flatState,
@@ -2470,11 +2350,16 @@ function buildStateResponsePayload(env, tf = "5", options = {}) {
   };
 }
 
-function sendWsPayloadToClient(ws, env, options = {}) {
+/* ================= WEBSOCKET BROADCAST TERISOLASI PER AKUN ================= */
+let wss = null;
+
+function sendWsPayloadToClient(ws, accountId, env) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   try {
-    const clientEnv = normalizeEnv(env || ws.clientEnv || state.activeEnv || "demo");
-    const payload = buildStateResponsePayload(clientEnv, "5", {
+    const cleanAccountId = normalizeAccountId(accountId || ws.clientAccountId || "account1");
+    const store = getStore(cleanAccountId);
+    const clientEnv = normalizeEnv(env || ws.clientEnv || store.state.activeEnv || "demo");
+    const payload = buildStateResponsePayload(cleanAccountId, clientEnv, {
       date: "ALL",
       includeArchive: true,
     });
@@ -2484,46 +2369,52 @@ function sendWsPayloadToClient(ws, env, options = {}) {
   }
 }
 
-function flushWsBroadcast(envOverride = null) {
-  lastWsBroadcastAt = Date.now();
-  if (wsBroadcastTimer) {
-    clearTimeout(wsBroadcastTimer);
-    wsBroadcastTimer = null;
+function flushWsBroadcast(accountId, envOverride = null) {
+  const cleanAccountId = normalizeAccountId(accountId);
+  const store = getStore(cleanAccountId);
+  store.lastWsBroadcastAt = Date.now();
+  if (store.wsBroadcastTimer) {
+    clearTimeout(store.wsBroadcastTimer);
+    store.wsBroadcastTimer = null;
   }
   if (!wss || !wss.clients || wss.clients.size === 0) return;
 
   wss.clients.forEach((client) => {
-    if (client.readyState === WebSocket.OPEN) {
-      const targetEnv = envOverride || client.clientEnv || state.activeEnv || "demo";
-      sendWsPayloadToClient(client, targetEnv, { date: "ALL" });
+    if (client.readyState === WebSocket.OPEN && normalizeAccountId(client.clientAccountId) === cleanAccountId) {
+      const targetEnv = envOverride || client.clientEnv || store.state.activeEnv || "demo";
+      sendWsPayloadToClient(client, cleanAccountId, targetEnv);
     }
   });
 }
 
-function broadcastStateToClients(envOverride = null, immediate = false) {
+function broadcastStateToClients(accountId, envOverride = null, immediate = false) {
   if (!wss || !wss.clients || wss.clients.size === 0) return;
+  const cleanAccountId = normalizeAccountId(accountId);
+  const store = getStore(cleanAccountId);
+
   if (immediate) {
-    flushWsBroadcast(envOverride);
+    flushWsBroadcast(cleanAccountId, envOverride);
     return;
   }
-  const elapsed = Date.now() - lastWsBroadcastAt;
+  const elapsed = Date.now() - store.lastWsBroadcastAt;
   if (elapsed >= WS_BROADCAST_MIN_INTERVAL_MS) {
-    flushWsBroadcast(envOverride);
+    flushWsBroadcast(cleanAccountId, envOverride);
     return;
   }
-  if (!wsBroadcastTimer) {
-    wsBroadcastTimer = setTimeout(() => {
-      flushWsBroadcast(envOverride);
+  if (!store.wsBroadcastTimer) {
+    store.wsBroadcastTimer = setTimeout(() => {
+      flushWsBroadcast(cleanAccountId, envOverride);
     }, Math.max(20, WS_BROADCAST_MIN_INTERVAL_MS - elapsed));
   }
 }
 
+/* ================= HTTP SERVER & ROUTING ================= */
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env, X-Symbol, X-Bridge-Token",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Id, X-Account-Env, X-User-Email, X-Symbol, X-Bridge-Token",
   });
   res.end(JSON.stringify(payload));
 }
@@ -2569,7 +2460,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Env, X-Symbol, X-Bridge-Token",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Id, X-Account-Env, X-User-Email, X-Symbol, X-Bridge-Token",
     });
     res.end();
     return;
@@ -2586,33 +2477,57 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    /* ---- LOGIN (MEMETAKAN EMAIL KE AKUN 1 ATAU AKUN 2) ---- */
     if (req.method === "POST" && pathname === "/api/login") {
       const body = await readJsonBody(req);
       const email = String(body.email || "").trim().toLowerCase();
       const password = String(body.password || "");
-      if (email === TERMINAL_EMAIL && password === TERMINAL_PASSWORD) {
-        writeVpsLog("INFO", "AUTH", `Login berhasil: ${email}`);
-        return sendJson(res, 200, { ok: true, user: email, symbol: FOCUSED_SYMBOL, timeframe: LOCKED_TF });
+      const requestedSlot = body.accountId ? normalizeAccountId(body.accountId) : null;
+
+      let matchedProfile = null;
+      for (const slot of ACCOUNT_SLOTS) {
+        const prof = ACCOUNT_PROFILES[slot];
+        if (requestedSlot && prof.id !== requestedSlot) continue;
+        if (email === prof.email && password === prof.password) {
+          matchedProfile = prof;
+          break;
+        }
       }
+
+      if (matchedProfile) {
+        const token = issueSessionToken(matchedProfile.id, matchedProfile.email);
+        writeVpsLog("INFO", "AUTH", `Login berhasil [${matchedProfile.label}]: ${email}`);
+        return sendJson(res, 200, {
+          ok: true,
+          token,
+          accountId: matchedProfile.id,
+          accountLabel: matchedProfile.label,
+          user: email,
+          symbol: FOCUSED_SYMBOL,
+          timeframe: LOCKED_TF,
+        });
+      }
+
       writeVpsLog("WARN", "AUTH", `Percobaan login gagal: ${email || "(kosong)"}`);
-      return sendJson(res, 401, { ok: false, message: "Email atau password salah" });
+      return sendJson(res, 401, { ok: false, message: "Email, password, atau pilihan akun tidak sesuai" });
     }
 
+    const body = req.method === "POST" ? await readJsonBody(req) : {};
+    const accountId = resolveRequestAccountId(req, parsedUrl, body);
+    const store = getStore(accountId);
+    const targetEnv = resolveRequestEnv(accountId, req, parsedUrl, body);
+
     if (req.method === "POST" && pathname === "/api/symbol") {
-      const body = await readJsonBody(req);
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      state.activeSymbol = FOCUSED_SYMBOL;
-      state.timeframe = LOCKED_TF;
-      saveStateToDisk(true);
-      broadcastStateToClients(targetEnv, true);
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
+      store.state.activeSymbol = FOCUSED_SYMBOL;
+      store.state.timeframe = LOCKED_TF;
+      saveStateToDisk(accountId, true);
+      broadcastStateToClients(accountId, targetEnv, true);
+      return sendJson(res, 200, buildStateResponsePayload(accountId, targetEnv));
     }
 
     if (req.method === "POST" && pathname === "/api/broker/account") {
-      const body = await readJsonBody(req);
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      state.activeEnv = targetEnv;
-      const acc = getAccount(targetEnv);
+      store.state.activeEnv = targetEnv;
+      const acc = getSubAccount(accountId, targetEnv);
 
       if (typeof body.syncBalanceFromBroker === "boolean") {
         acc.syncBalanceFromBroker = body.syncBalanceFromBroker;
@@ -2622,24 +2537,22 @@ const server = http.createServer(async (req, res) => {
         applyBrokerBalanceSync(acc, body.balance, body.equity);
       }
 
-      saveStateToDisk(true);
-      broadcastStateToClients(targetEnv, true);
-      writeVpsLog("INFO", "BROKER_ENV", `Akun Exness aktif diubah ke ${targetEnv.toUpperCase()} (${FOCUSED_SYMBOL})`, {
+      saveStateToDisk(accountId, true);
+      broadcastStateToClients(accountId, targetEnv, true);
+      writeVpsLog("INFO", "BROKER_ENV", `[${accountId.toUpperCase()}] Akun Exness diubah ke ${targetEnv.toUpperCase()}`, {
         balance: acc.balance,
         equity: acc.equity,
-        syncBalanceFromBroker: acc.syncBalanceFromBroker,
       });
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
+      return sendJson(res, 200, buildStateResponsePayload(accountId, targetEnv));
     }
 
     if (req.method === "GET" && pathname === "/api/state") {
-      const targetEnv = resolveRequestEnv(req, parsedUrl);
       const dateParam = parsedUrl.searchParams.get("date") || "ALL";
       const includeArchiveParam = parsedUrl.searchParams.get("includeArchive") !== "0";
       return sendJson(
         res,
         200,
-        buildStateResponsePayload(targetEnv, "5", {
+        buildStateResponsePayload(accountId, targetEnv, {
           date: dateParam,
           includeArchive: includeArchiveParam,
         })
@@ -2661,10 +2574,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && pathname === "/api/settings") {
-      const body = await readJsonBody(req);
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      state.activeEnv = targetEnv;
-      const acc = getAccount(targetEnv);
+      store.state.activeEnv = targetEnv;
+      const acc = getSubAccount(accountId, targetEnv);
 
       const topLevelRiskHints = {};
       for (const hintKey of [
@@ -2674,6 +2585,7 @@ const server = http.createServer(async (req, res) => {
         "quickCloseUsd",
         "slPipsDefault",
         "rrTarget",
+        "pendingAfterSlEnabled",
         "lossReentryEnabled",
         "lossReentryMode",
         "lossReentryDelaySec",
@@ -2682,21 +2594,22 @@ const server = http.createServer(async (req, res) => {
         if (body[hintKey] !== undefined) topLevelRiskHints[hintKey] = body[hintKey];
       }
 
-      if (body.riskConfig || Object.keys(topLevelRiskHints).length > 0) {
+      if (body.riskConfig || body.pendingAfterSlConfig || Object.keys(topLevelRiskHints).length > 0) {
         acc.riskConfig = sanitizeRiskConfig({
           ...(acc.riskConfig || {}),
           ...(body.riskConfig || {}),
+          ...(body.pendingAfterSlConfig ? { pendingAfterSl: body.pendingAfterSlConfig } : {}),
           ...topLevelRiskHints,
         });
-        if (!acc.riskConfig.lossReentryEnabled) {
+        if (!acc.riskConfig.pendingAfterSlEnabled && !acc.riskConfig.lossReentryEnabled) {
           acc.pendingAfterLoss = null;
         }
       }
       if (body.sessionConfig) {
-        state.sessionConfig = { ...state.sessionConfig, ...body.sessionConfig };
+        store.state.sessionConfig = { ...store.state.sessionConfig, ...body.sessionConfig };
       }
       if (body.newsConfig) {
-        state.newsConfig = { ...state.newsConfig, ...body.newsConfig };
+        store.state.newsConfig = { ...store.state.newsConfig, ...body.newsConfig };
       }
       if (typeof body.syncBalanceFromBroker === "boolean") {
         acc.syncBalanceFromBroker = body.syncBalanceFromBroker;
@@ -2724,59 +2637,38 @@ const server = http.createServer(async (req, res) => {
         acc.spreadBySymbol = { [FOCUSED_SYMBOL]: sp };
       }
 
-      saveStateToDisk(true);
-      broadcastStateToClients(targetEnv, true);
-      writeVpsLog("INFO", "SETTINGS", `[${targetEnv.toUpperCase()}] [${FOCUSED_SYMBOL}] Konfigurasi disimpan`, {
-        initialBalance: acc.initialBalance,
-        balance: acc.balance,
-        tpUsd: acc.riskConfig.quickCloseUsd,
-        tpPips: resolveTargetTpPips(acc.riskConfig, acc.riskConfig.slPipsDefault),
-        slPips: acc.riskConfig.slPipsDefault,
-        lossReentryEnabled: acc.riskConfig.lossReentryEnabled,
-        lossReentryMode: acc.riskConfig.lossReentryMode,
-        lossReentryDelaySec: acc.riskConfig.lossReentryDelaySec,
-        lossReentryOffsetPips: acc.riskConfig.lossReentryOffsetPips,
-      });
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
+      saveStateToDisk(accountId, true);
+      broadcastStateToClients(accountId, targetEnv, true);
+      writeVpsLog("INFO", "SETTINGS", `[${accountId.toUpperCase()}][${targetEnv.toUpperCase()}] Konfigurasi disimpan`);
+      return sendJson(res, 200, buildStateResponsePayload(accountId, targetEnv));
     }
 
     if (req.method === "POST" && pathname === "/api/mode") {
-      const body = await readJsonBody(req);
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const acc = getAccount(targetEnv);
-
+      const acc = getSubAccount(accountId, targetEnv);
       if (typeof body.isAutoExec === "boolean") acc.isAutoExec = body.isAutoExec;
       if (typeof body.isPaused === "boolean") acc.isPaused = body.isPaused;
-      saveStateToDisk(true);
-      broadcastStateToClients(targetEnv, true);
-      writeVpsLog("INFO", "MODE", `[${targetEnv.toUpperCase()}] Mode eksekusi diubah`, {
-        isAutoExec: acc.isAutoExec,
-        isPaused: acc.isPaused,
-      });
-      return sendJson(res, 200, buildStateResponsePayload(targetEnv, "5"));
+      saveStateToDisk(accountId, true);
+      broadcastStateToClients(accountId, targetEnv, true);
+      return sendJson(res, 200, buildStateResponsePayload(accountId, targetEnv));
     }
 
     if (req.method === "POST" && pathname === "/api/trade/manual") {
-      const body = await readJsonBody(req);
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
       const action = String(body.action || "BUY").toUpperCase();
-      const result = await openSignalPositions(targetEnv, action, null, 1, "MANUAL");
+      const result = await openSignalPositions(accountId, targetEnv, action, null, 1, "MANUAL");
       if (!result.ok) {
-        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", ...buildStateResponsePayload(targetEnv, "5") });
+        return sendJson(res, 400, { ok: false, message: result.reason || "Order ditolak", ...buildStateResponsePayload(accountId, targetEnv) });
       }
-      return sendJson(res, 200, { ok: true, queued: result.opened, ...buildStateResponsePayload(targetEnv, "5") });
+      return sendJson(res, 200, { ok: true, queued: result.opened, ...buildStateResponsePayload(accountId, targetEnv) });
     }
 
     if (req.method === "POST" && pathname === "/api/trade/close") {
-      const body = await readJsonBody(req);
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const acc = getAccount(targetEnv);
+      const acc = getSubAccount(accountId, targetEnv);
       const targetId = body.id;
       const currentPrice = getCurrentPrice();
 
       if (targetId === "ALL") {
         if (!acc.openPositions.length) {
-          return sendJson(res, 200, { ok: true, closingCount: 0, ...buildStateResponsePayload(targetEnv, "5") });
+          return sendJson(res, 200, { ok: true, closingCount: 0, ...buildStateResponsePayload(accountId, targetEnv) });
         }
         for (const pos of acc.openPositions) {
           markPositionClosing(acc, pos, "MANUAL_CLOSE_ALL", currentPrice);
@@ -2784,22 +2676,19 @@ const server = http.createServer(async (req, res) => {
       } else {
         const pos = acc.openPositions.find((p) => p.id === targetId || String(p.ticket || "") === String(targetId));
         if (!pos) {
-          return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", ...buildStateResponsePayload(targetEnv, "5") });
+          return sendJson(res, 404, { ok: false, message: "Posisi tidak ditemukan", ...buildStateResponsePayload(accountId, targetEnv) });
         }
         markPositionClosing(acc, pos, "MANUAL_CLOSE", currentPrice);
       }
 
-      saveStateToDisk(true);
-      broadcastStateToClients(targetEnv, true);
-      return sendJson(res, 200, { ok: true, status: "CLOSING", ...buildStateResponsePayload(targetEnv, "5") });
+      saveStateToDisk(accountId, true);
+      broadcastStateToClients(accountId, targetEnv, true);
+      return sendJson(res, 200, { ok: true, status: "CLOSING", ...buildStateResponsePayload(accountId, targetEnv) });
     }
 
     if (req.method === "POST" && pathname === "/api/journal/delete") {
-      const body = await readJsonBody(req);
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const acc = getAccount(targetEnv);
+      const acc = getSubAccount(accountId, targetEnv);
       const targetId = String(body.id || "").trim();
-
       if (!targetId) {
         return sendJson(res, 400, { ok: false, message: "ID transaksi wajib diisi" });
       }
@@ -2813,29 +2702,23 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 404, { ok: false, message: "Transaksi tidak ditemukan" });
       }
 
-      saveStateToDisk(true);
-      broadcastStateToClients(targetEnv, true);
-      writeVpsLog("INFO", "JOURNAL_DELETE", `[${targetEnv.toUpperCase()}] Menghapus transaksi ${targetId}`);
+      saveStateToDisk(accountId, true);
+      broadcastStateToClients(accountId, targetEnv, true);
       return sendJson(res, 200, {
         ok: true,
         deletedId: targetId,
-        ...buildStateResponsePayload(targetEnv, "5", {
-          date: body.date || "ALL",
-          includeArchive: true,
-        }),
+        ...buildStateResponsePayload(accountId, targetEnv, { date: body.date || "ALL", includeArchive: true }),
       });
     }
 
     if (req.method === "POST" && pathname === "/api/journal/reset") {
-      const body = await readJsonBody(req);
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const acc = getAccount(targetEnv);
+      const acc = getSubAccount(accountId, targetEnv);
       const keepHistory = body.keepHistory !== false;
       const parsedTargetBalance = parseLooseNumber(body.setBalance, NaN);
       const targetBalance =
         Number.isFinite(parsedTargetBalance) && parsedTargetBalance >= 0
           ? Math.max(0, parsedTargetBalance)
-          : Number(acc.initialBalance || 10);
+          : Number(acc.initialBalance || 100);
 
       if (keepHistory && Array.isArray(acc.journal) && acc.journal.length > 0) {
         const existingArchiveIds = new Set((acc.archivedJournal || []).map((x) => String(x.id)));
@@ -2847,46 +2730,41 @@ const server = http.createServer(async (req, res) => {
         acc.archivedJournal = [];
       }
 
-      const cleanBalance = Number(targetBalance.toFixed(2));
-      acc.initialBalance = cleanBalance;
-      acc.balance = cleanBalance;
-      acc.equity = cleanBalance;
-      acc.openPositions = [];
-      acc.journal = [];
-      acc.pendingAfterLoss = null;
-      acc.balanceAnchor = {
-        date: getTodayIsoWib(),
-        balance: cleanBalance,
-        updatedAt: new Date().toISOString(),
-      };
-
-      if (acc.brokerAccount) {
-        acc.brokerAccount.balance = cleanBalance;
-        acc.brokerAccount.equity = cleanBalance;
+      if (!body.resetGuardOnly) {
+        const cleanBalance = Number(targetBalance.toFixed(2));
+        acc.initialBalance = cleanBalance;
+        acc.balance = cleanBalance;
+        acc.equity = cleanBalance;
+        acc.openPositions = [];
+        acc.journal = [];
+        acc.pendingAfterLoss = null;
+        acc.balanceAnchor = {
+          date: getTodayIsoWib(),
+          balance: cleanBalance,
+          updatedAt: new Date().toISOString(),
+        };
+        if (acc.brokerAccount) {
+          acc.brokerAccount.balance = cleanBalance;
+          acc.brokerAccount.equity = cleanBalance;
+        }
       }
 
-      saveStateToDisk(true);
-      broadcastStateToClients(targetEnv, true);
-      writeVpsLog("WARN", "JOURNAL_RESET", `[${targetEnv.toUpperCase()}] Saldo di-set ke ${cleanBalance} (arsip=${acc.archivedJournal.length})`);
+      saveStateToDisk(accountId, true);
+      broadcastStateToClients(accountId, targetEnv, true);
       return sendJson(res, 200, {
         ok: true,
-        message: "Saldo disetel sesuai target dan riwayat tetap tersimpan di arsip",
-        ...buildStateResponsePayload(targetEnv, "5", {
-          date: "ALL",
-          includeArchive: true,
-        }),
+        ...buildStateResponsePayload(accountId, targetEnv, { date: "ALL", includeArchive: true }),
       });
     }
 
     if (req.method === "POST" && pathname === "/api/import-backtest") {
-      const body = await readJsonBody(req);
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const acc = getAccount(targetEnv);
+      const acc = getSubAccount(accountId, targetEnv);
       const trades = Array.isArray(body.trades) ? body.trades : [];
       const replaceExisting = Boolean(body.replaceExisting);
 
       const normalized = trades.map((t, idx) => ({
-        id: t.id || `bt_${targetEnv}_${Date.now()}_${idx}`,
+        id: t.id || `bt_${accountId}_${targetEnv}_${Date.now()}_${idx}`,
+        accountId,
         env: targetEnv,
         pair: FOCUSED_SYMBOL,
         timeframe: LOCKED_TF,
@@ -2905,50 +2783,39 @@ const server = http.createServer(async (req, res) => {
       }));
 
       acc.journal = replaceExisting ? normalized : [...normalized, ...acc.journal];
-      saveStateToDisk(true);
-      broadcastStateToClients(targetEnv, true);
-      writeVpsLog("INFO", "IMPORT_BT", `[${targetEnv.toUpperCase()}] Mengimpor ${normalized.length} data backtest XAU/USD`, { replaceExisting });
-      return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(targetEnv, "5") });
+      saveStateToDisk(accountId, true);
+      broadcastStateToClients(accountId, targetEnv, true);
+      return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(accountId, targetEnv) });
     }
 
+    /* ---- MT5 BRIDGE ENDPOINTS (TERISOLASI PER AKUN 1 / AKUN 2) ---- */
     if (req.method === "POST" && pathname === "/api/mt5/open") {
-      const body = await readJsonBody(req);
-      if (!isBridgeTokenValid(req, body)) {
+      if (!isBridgeTokenValid(req, body, accountId)) {
         return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
       }
-
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const acc = getAccount(targetEnv);
-      lastMt5HeartbeatAt[targetEnv] = Date.now();
-      lastMt5SymbolTickAt = Date.now();
+      const acc = getSubAccount(accountId, targetEnv);
+      store.lastMt5HeartbeatAt[targetEnv] = Date.now();
+      store.lastMt5SymbolTickAt = Date.now();
 
       if (body.openPrice !== undefined && !Number.isNaN(Number(body.openPrice)) && Number(body.openPrice) > 10) {
-        state.price = Number(Number(body.openPrice).toFixed(2));
-        state.prices = { [FOCUSED_SYMBOL]: state.price };
+        marketFeed.price = Number(Number(body.openPrice).toFixed(2));
       }
 
       const openedPos = recordMt5OpenedPosition(acc, body);
-      saveStateToDisk(true);
-      broadcastStateToClients(targetEnv, true);
+      saveStateToDisk(accountId, true);
+      broadcastStateToClients(accountId, targetEnv, true);
 
-      return sendJson(res, 200, {
-        ok: true,
-        position: openedPos,
-        ...buildStateResponsePayload(targetEnv, "5"),
-      });
+      return sendJson(res, 200, { ok: true, position: openedPos, ...buildStateResponsePayload(accountId, targetEnv) });
     }
 
     if (req.method === "POST" && (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick")) {
-      const body = await readJsonBody(req);
-
-      if (!isBridgeTokenValid(req, body)) {
+      if (!isBridgeTokenValid(req, body, accountId)) {
         return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
       }
 
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const acc = getAccount(targetEnv);
-      lastMt5HeartbeatAt[targetEnv] = Date.now();
-      lastMt5SymbolTickAt = Date.now();
+      const acc = getSubAccount(accountId, targetEnv);
+      store.lastMt5HeartbeatAt[targetEnv] = Date.now();
+      store.lastMt5SymbolTickAt = Date.now();
 
       const confirmedClosed = processMt5CloseConfirmations(acc, body);
       const syncedPos = syncMt5LivePositions(acc, body);
@@ -2962,8 +2829,9 @@ const server = http.createServer(async (req, res) => {
         applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
       }
       if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
-        const feedLabel = String(body.source || "MT5_XAU_LIVE").trim();
+        const feedLabel = String(body.source || `MT5_${accountId.toUpperCase()}_LIVE`).trim();
         applyIncomingPrice(Number(body.price), feedLabel, {
+          accountId,
           env: targetEnv,
           bid: body.bid,
           ask: body.ask,
@@ -2973,40 +2841,39 @@ const server = http.createServer(async (req, res) => {
         monitorAllAccountsPositions();
         refreshOpenPositionsMetrics(acc);
         if (confirmedClosed || syncedPos) {
-          saveStateToDisk(true);
+          saveStateToDisk(accountId, true);
         }
-        broadcastStateToClients(targetEnv, confirmedClosed || syncedPos);
+        broadcastStateToClients(accountId, targetEnv, confirmedClosed || syncedPos);
       }
 
-      const queuedCommands = Array.isArray(pendingMt5Commands[targetEnv]) ? [...pendingMt5Commands[targetEnv]] : [];
-      pendingMt5Commands[targetEnv] = [];
+      const queuedCommands = Array.isArray(store.pendingMt5Commands[targetEnv]) ? [...store.pendingMt5Commands[targetEnv]] : [];
+      store.pendingMt5Commands[targetEnv] = [];
 
       return sendJson(res, 200, {
         ok: true,
+        accountId,
         symbol: FOCUSED_SYMBOL,
         timeframe: LOCKED_TF,
         broker: "exness",
         env: targetEnv,
-        feedSource: liveFeedSource,
+        feedSource: marketFeed.liveFeedSource,
         balance: acc.balance,
         equity: acc.equity,
         livePrice: getCurrentPrice(),
         aiEvaluation: getSymbolEval(),
         commands: queuedCommands,
-        needHistory: !barsAreReal,
+        needHistory: !marketFeed.barsAreReal,
       });
     }
 
     if (req.method === "POST" && pathname === "/api/mt5/modify-confirm") {
-      const body = await readJsonBody(req);
-      if (!isBridgeTokenValid(req, body)) {
+      if (!isBridgeTokenValid(req, body, accountId)) {
         return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
       }
 
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const acc = getAccount(targetEnv);
-      lastMt5HeartbeatAt[targetEnv] = Date.now();
-      lastMt5SymbolTickAt = Date.now();
+      const acc = getSubAccount(accountId, targetEnv);
+      store.lastMt5HeartbeatAt[targetEnv] = Date.now();
+      store.lastMt5SymbolTickAt = Date.now();
 
       const ticketNum = Number(body.ticket || 0);
       const orderId = String(body.orderId || "").trim();
@@ -3023,49 +2890,34 @@ const server = http.createServer(async (req, res) => {
         pos.lastLockedSl = confirmedSl;
         const baseLock = String(body.lockStatus || pos.lockStatus || "PROFIT_LOCKED").replace(/\s*\(WAIT_MT5\)/g, "");
         pos.lockStatus = `${baseLock} CONFIRMED`;
-        writeVpsLog(
-          "INFO",
-          "PROFIT_LOCK_CONFIRM",
-          `[${targetEnv.toUpperCase()}] [${FOCUSED_SYMBOL}] [M5] SL terkonfirmasi geser di MT5`,
-          { id: pos.id, ticket: pos.ticket || pos.mt5Ticket, newSl: confirmedSl, lockStatus: pos.lockStatus }
-        );
-        saveStateToDisk(true);
-        broadcastStateToClients(targetEnv, true);
+        saveStateToDisk(accountId, true);
+        broadcastStateToClients(accountId, targetEnv, true);
       }
 
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true, accountId });
     }
 
     if (req.method === "POST" && pathname === "/api/mt5/close-confirm") {
-      const body = await readJsonBody(req);
-
-      if (!isBridgeTokenValid(req, body)) {
+      if (!isBridgeTokenValid(req, body, accountId)) {
         return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
       }
 
-      const targetEnv = resolveRequestEnv(req, parsedUrl, body);
-      const acc = getAccount(targetEnv);
-      lastMt5HeartbeatAt[targetEnv] = Date.now();
-      lastMt5SymbolTickAt = Date.now();
+      const acc = getSubAccount(accountId, targetEnv);
+      store.lastMt5HeartbeatAt[targetEnv] = Date.now();
+      store.lastMt5SymbolTickAt = Date.now();
 
       const confirmedClosed = processMt5CloseConfirmations(acc, body);
       if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
         applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
       }
 
-      saveStateToDisk(true);
-      broadcastStateToClients(targetEnv, true);
-      return sendJson(res, 200, {
-        ok: true,
-        confirmedClosed,
-        ...buildStateResponsePayload(targetEnv, "5"),
-      });
+      saveStateToDisk(accountId, true);
+      broadcastStateToClients(accountId, targetEnv, true);
+      return sendJson(res, 200, { ok: true, confirmedClosed, ...buildStateResponsePayload(accountId, targetEnv) });
     }
 
     if (req.method === "POST" && pathname === "/api/mt5/history") {
-      const body = await readJsonBody(req);
-
-      if (!isBridgeTokenValid(req, body)) {
+      if (!isBridgeTokenValid(req, body, accountId)) {
         return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
       }
 
@@ -3086,16 +2938,13 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { ok: false, message: "Candle terlalu sedikit atau tidak valid", received: src.length });
       }
 
-      state.bars = clean;
-      state.barsBySymbol = { [FOCUSED_SYMBOL]: clean };
-      barsAreReal = true;
+      marketFeed.bars = clean;
+      marketFeed.barsAreReal = true;
       const lastClose = clean[clean.length - 1].close;
-      const evalM5 = evaluateM5ScalpSetup(clean, lastClose);
-      state.aiEvaluation = evalM5;
-      state.evalBySymbol = { [FOCUSED_SYMBOL]: evalM5 };
-      saveStateToDisk();
-      broadcastStateToClients(state.activeEnv, true);
-      writeVpsLog("INFO", "MT5_HISTORY", `Candle asli dari MT5 diterima: ${clean.length} bar M5`, { last: lastClose });
+      marketFeed.aiEvaluation = evaluateM5ScalpSetup(clean, lastClose);
+      for (const slotId of ACCOUNT_SLOTS) {
+        broadcastStateToClients(slotId, null, true);
+      }
       return sendJson(res, 200, { ok: true, count: clean.length });
     }
 
@@ -3106,13 +2955,20 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+/* ================= WEBSOCKET SERVER PER AKUN ================= */
 wss = new WebSocketServer({ server, path: "/ws" });
 wss.on("connection", (ws, req) => {
   const reqUrl = new URL(req.url || "/ws", `http://${req.headers.host || "localhost"}`);
-  ws.clientEnv = normalizeEnv(reqUrl.searchParams.get("env") || state.activeEnv || "demo");
-  ws.clientDate = reqUrl.searchParams.get("date") || "ALL";
+  const tokenParam = reqUrl.searchParams.get("token");
+  const resolvedAccId =
+    (tokenParam && activeAuthTokens.get(tokenParam)?.accountId) ||
+    normalizeAccountId(reqUrl.searchParams.get("accountId") || reqUrl.searchParams.get("account") || "account1");
 
-  sendWsPayloadToClient(ws, ws.clientEnv, { date: ws.clientDate });
+  const store = getStore(resolvedAccId);
+  ws.clientAccountId = resolvedAccId;
+  ws.clientEnv = normalizeEnv(reqUrl.searchParams.get("env") || store.state.activeEnv || "demo");
+
+  sendWsPayloadToClient(ws, ws.clientAccountId, ws.clientEnv);
 
   ws.on("message", (raw) => {
     try {
@@ -3122,27 +2978,30 @@ wss.on("connection", (ws, req) => {
           ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
         }
       } else if (msg?.type === "subscribe") {
+        if (msg.token && activeAuthTokens.has(msg.token)) {
+          ws.clientAccountId = activeAuthTokens.get(msg.token).accountId;
+        } else if (msg.accountId || msg.account) {
+          ws.clientAccountId = normalizeAccountId(msg.accountId || msg.account);
+        }
         if (msg.env) ws.clientEnv = normalizeEnv(msg.env);
-        if (msg.date !== undefined) ws.clientDate = String(msg.date || "ALL");
-        sendWsPayloadToClient(ws, ws.clientEnv, { date: ws.clientDate });
+        sendWsPayloadToClient(ws, ws.clientAccountId, ws.clientEnv);
       }
     } catch {}
   });
 });
 
-loadStateFromDisk();
-writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
-  broker: "exness",
+for (const slotId of ACCOUNT_SLOTS) {
+  loadAccountStateFromDisk(slotId);
+}
+
+writeVpsLog("INFO", "BOOT", `Server GOLDPILOT 2-Akun berjalan di port ${PORT}`, {
+  accounts: {
+    account1: ACCOUNT_PROFILES.account1.email,
+    account2: ACCOUNT_PROFILES.account2.email,
+  },
   symbol: FOCUSED_SYMBOL,
   timeframe: LOCKED_TF,
-  wsPath: "/ws",
-  stateFile: STATE_FILE_PATH,
-  executionMode: EXECUTION_MODE,
-  serverAutoOpen: SERVER_AUTO_OPEN,
-  aiEngine: GEMINI_API_KEY ? `GEMINI (${GEMINI_MODEL})` : "LOCAL_HEURISTIC",
-  feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
-  minAiScore: MIN_AI_SCORE,
-  logFile: LOG_FILE_PATH,
+  dataDir: DATA_DIR,
 });
 
 if (LIVE_PRICE_API_KEY) {
@@ -3154,9 +3013,12 @@ setInterval(advanceMarketTick, 800);
 
 process.on("SIGTERM", () => {
   isShuttingDown = true;
-  saveStateToDisk(true);
+  for (const slotId of ACCOUNT_SLOTS) {
+    saveStateToDisk(slotId, true);
+    const s = getStore(slotId);
+    if (s.wsBroadcastTimer) clearTimeout(s.wsBroadcastTimer);
+  }
   if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
-  if (wsBroadcastTimer) clearTimeout(wsBroadcastTimer);
   if (priceWs) {
     try { priceWs.close(); } catch {}
   }
@@ -3166,5 +3028,5 @@ process.on("SIGTERM", () => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT} (HTTP + WS /ws • ${FOCUSED_SYMBOL} ${LOCKED_TF})`);
+  writeVpsLog("INFO", "HTTP_LISTEN", `Mendengarkan koneksi di 0.0.0.0:${PORT} (2 Akun Terisolasi)`);
 });

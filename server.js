@@ -9,7 +9,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const TERMINAL_EMAIL = String(process.env.TERMINAL_EMAIL || "jessicantik@gmail.com").trim().toLowerCase();
-const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicanti");
+const TERMINAL_PASSWORD = String(process.env.TERMINAL_PASSWORD || "jessicantik");
 const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 62);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
 const SERVER_AUTO_OPEN = String(process.env.SERVER_AUTO_OPEN || "true").trim().toLowerCase() === "true";

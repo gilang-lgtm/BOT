@@ -20,6 +20,24 @@ const PROFIT_LOCK_RETRY_MS = Math.max(2500, Number(process.env.PROFIT_LOCK_RETRY
 const LOCKED_TF = "M5";
 const FOCUSED_SYMBOL = "XAU/USD";
 
+const XAU_SPEC = {
+  symbol: FOCUSED_SYMBOL,
+  brokerSymbol: String(process.env.MT5_XAU_SYMBOL || "XAUUSDm").trim(),
+  finnhubSymbol: String(process.env.FINNHUB_XAU_SYMBOL || "OANDA:XAU_USD").trim(),
+  defaultPrice: Number(process.env.XAU_DEFAULT_PRICE || 2650.0),
+  pipsPerPoint: 10,
+  usdPerPointPerLot: 100,
+  defaultSpreadPips: 1.5,
+  maxSpreadPips: 3.5,
+  defaultSlPips: 10.0,
+  simDrift: 0.65,
+  minBodySize: 0.35,
+  minWickSize: 0.35,
+  emaGapThreshold: 0.15,
+  emaPullbackTol: 0.6,
+  swingNearTol: 0.45,
+};
+
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || "").trim();
 const GEMINI_MODEL = String(process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
 const GEMINI_FALLBACK_MODEL = String(process.env.GEMINI_FALLBACK_MODEL || "").trim();

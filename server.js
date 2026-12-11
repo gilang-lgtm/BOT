@@ -71,38 +71,23 @@ const DATA_DIR = resolveBaseDataDir();
 const LOG_FILE_PATH = process.env.LOG_FILE_PATH || path.join(DATA_DIR, "terminal-events.log");
 const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
 
+function normalizeAccountIdStrict(raw) {
+  const v = String(raw || "").trim().toLowerCase();
+  if (v === "2" || v === "acc2" || v === "account2" || v === "akun2") return "account2";
+  if (v === "1" || v === "acc1" || v === "account1" || v === "akun1") return "account1";
+  return "";
+}
+
+function normalizeAccountId(raw) {
+  return normalizeAccountIdStrict(raw) || "account1";
+}
+
 function getAccountStateFilePath(accountId) {
   const cleanId = normalizeAccountId(accountId);
   if (cleanId === "account1" && process.env.STATE_FILE_PATH && String(process.env.STATE_FILE_PATH).trim()) {
     return String(process.env.STATE_FILE_PATH).trim();
   }
   return path.join(DATA_DIR, `terminal-state-${cleanId}.json`);
-}
-
-const XAU_SPEC = {
-  symbol: FOCUSED_SYMBOL,
-  brokerSymbol: process.env.BROKER_SYMBOL_XAU || process.env.BROKER_SYMBOL || "XAUUSDm",
-  finnhubSymbol: process.env.FINNHUB_SYMBOL_XAU || "OANDA:XAU_USD",
-  defaultPrice: 3630.4,
-  pipsPerPoint: 10,
-  usdPerPointPerLot: 100,
-  defaultSpreadPips: 1.8,
-  defaultSlPips: 10.0,
-  defaultQuickClosePips: 5.0,
-  maxSpreadPips: 3.5,
-  emaGapThreshold: 0.06,
-  emaPullbackTol: 0.15,
-  swingNearTol: 0.15,
-  minBodySize: 0.15,
-  minWickSize: 0.25,
-  simDrift: 1.1,
-  simStep: 0.08,
-};
-
-function normalizeAccountId(raw) {
-  const v = String(raw || "").trim().toLowerCase();
-  if (v === "2" || v === "acc2" || v === "account2" || v === "akun2") return "account2";
-  return "account1";
 }
 
 function findAccountIdByEmail(email) {
@@ -442,7 +427,7 @@ const accountStores = {
     id: "account1",
     state: createDefaultAccountRootState("account1"),
     lastMt5HeartbeatAt: { demo: 0, real: 0 },
-    lastMt5SymbolTickAt: 0,
+    lastMt5SymbolTickAt: { demo: 0, real: 0 },
     pendingMt5Commands: { demo: [], real: [] },
     lastDiskSaveAt: 0,
     diskSaveTimer: null,
@@ -453,7 +438,7 @@ const accountStores = {
     id: "account2",
     state: createDefaultAccountRootState("account2"),
     lastMt5HeartbeatAt: { demo: 0, real: 0 },
-    lastMt5SymbolTickAt: 0,
+    lastMt5SymbolTickAt: { demo: 0, real: 0 },
     pendingMt5Commands: { demo: [], real: [] },
     lastDiskSaveAt: 0,
     diskSaveTimer: null,
@@ -462,7 +447,7 @@ const accountStores = {
   },
 };
 
-const activeAuthTokens = new Map(); // token -> { accountId, email, createdAt }
+const activeAuthTokens = new Map();
 
 function issueSessionToken(accountId, email) {
   const token = crypto.randomBytes(24).toString("hex");
@@ -537,26 +522,72 @@ function getSubAccount(accountId, env = null) {
   return acc;
 }
 
-function isMt5Connected(accountId, envName = null, maxAgeMs = MT5_DISCONNECT_GRACE_MS) {
+function markMt5Seen(accountId, env) {
   const store = getStore(accountId);
-  const symRecent = Date.now() - Number(store.lastMt5SymbolTickAt || 0) < maxAgeMs;
-  if (envName) {
-    const targetEnv = normalizeEnv(envName);
-    const hbRecent = Date.now() - Number(store.lastMt5HeartbeatAt[targetEnv] || 0) < maxAgeMs;
-    return symRecent || hbRecent;
+  const targetEnv = normalizeEnv(env || store.state.activeEnv || "demo");
+  const now = Date.now();
+  if (!store.lastMt5HeartbeatAt || typeof store.lastMt5HeartbeatAt !== "object") {
+    store.lastMt5HeartbeatAt = { demo: 0, real: 0 };
   }
-  const anyHbRecent =
-    Date.now() - Number(store.lastMt5HeartbeatAt.demo || 0) < maxAgeMs ||
-    Date.now() - Number(store.lastMt5HeartbeatAt.real || 0) < maxAgeMs;
-  return symRecent || anyHbRecent;
+  if (!store.lastMt5SymbolTickAt || typeof store.lastMt5SymbolTickAt !== "object") {
+    store.lastMt5SymbolTickAt = { demo: 0, real: 0 };
+  }
+  store.lastMt5HeartbeatAt[targetEnv] = now;
+  store.lastMt5SymbolTickAt[targetEnv] = now;
 }
 
-function isBridgeTokenValid(req, body = {}, accountId = "account1") {
-  const profile = ACCOUNT_PROFILES[normalizeAccountId(accountId)] || ACCOUNT_PROFILES.account1;
-  const requiredToken = profile.bridgeToken || MT5_BRIDGE_TOKEN;
-  if (!requiredToken) return true;
-  const incomingToken = String(req.headers["x-bridge-token"] || body.token || "").trim();
-  return incomingToken === requiredToken;
+function isMt5Connected(accountId, envName = null, maxAgeMs = MT5_DISCONNECT_GRACE_MS) {
+  const store = getStore(accountId);
+  const hbMap = store.lastMt5HeartbeatAt && typeof store.lastMt5HeartbeatAt === "object"
+    ? store.lastMt5HeartbeatAt
+    : { demo: 0, real: 0 };
+  const tickMap = store.lastMt5SymbolTickAt && typeof store.lastMt5SymbolTickAt === "object"
+    ? store.lastMt5SymbolTickAt
+    : { demo: 0, real: 0 };
+
+  if (envName) {
+    const targetEnv = normalizeEnv(envName);
+    const hbRecent = Date.now() - Number(hbMap[targetEnv] || 0) < maxAgeMs;
+    const tickRecent = Date.now() - Number(tickMap[targetEnv] || 0) < maxAgeMs;
+    return hbRecent || tickRecent;
+  }
+  return ["demo", "real"].some(
+    (e) => Date.now() - Number(hbMap[e] || 0) < maxAgeMs || Date.now() - Number(tickMap[e] || 0) < maxAgeMs
+  );
+}
+
+function resolveBridgeAccountAndToken(req, body = {}, parsedUrl = null) {
+  const incomingToken = String(
+    req.headers["x-bridge-token"] || body?.bridgeToken || body?.token || parsedUrl?.searchParams?.get("token") || ""
+  ).trim();
+
+  let tokenMatchedAccount = "";
+  if (incomingToken) {
+    for (const slot of ACCOUNT_SLOTS) {
+      const prof = ACCOUNT_PROFILES[slot];
+      if (prof.bridgeToken && prof.bridgeToken === incomingToken) {
+        tokenMatchedAccount = slot;
+        break;
+      }
+    }
+  }
+
+  const explicitAccount = normalizeAccountIdStrict(
+    body?.accountId || body?.account || req.headers["x-account-id"] || parsedUrl?.searchParams?.get("accountId") || parsedUrl?.searchParams?.get("account")
+  );
+
+  const resolvedAccountId = explicitAccount || tokenMatchedAccount || "";
+  if (!resolvedAccountId) {
+    return { ok: false, accountId: "", reason: 'Field "accountId" ("account1" atau "account2") wajib disertakan pada request MT5.' };
+  }
+
+  const prof = ACCOUNT_PROFILES[resolvedAccountId];
+  const expectedToken = prof.bridgeToken || MT5_BRIDGE_TOKEN;
+  if (expectedToken && incomingToken !== expectedToken) {
+    return { ok: false, accountId: resolvedAccountId, reason: `Bridge token tidak valid untuk ${prof.label}.` };
+  }
+
+  return { ok: true, accountId: resolvedAccountId, reason: "" };
 }
 
 function queueMt5Command(accountId, env, cmdObj) {
@@ -578,6 +609,7 @@ function queueMt5Command(accountId, env, cmdObj) {
   store.pendingMt5Commands[targetEnv].push({
     id: `cmd_${store.id}_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     accountId: store.id,
+    env: targetEnv,
     createdAt: new Date().toISOString(),
     symbol: FOCUSED_SYMBOL,
     brokerSymbol: XAU_SPEC.brokerSymbol,
@@ -2213,7 +2245,8 @@ function resolveRequestAccountId(req, parsedUrl, body = null) {
     parsedUrl?.searchParams?.get("account") ||
     req.headers["x-account-id"];
 
-  if (explicit) return normalizeAccountId(explicit);
+  const strictExplicit = normalizeAccountIdStrict(explicit);
+  if (strictExplicit) return strictExplicit;
 
   const byEmail = findAccountIdByEmail(body?.email || req.headers["x-user-email"]);
   if (byEmail) return byEmail;
@@ -2477,12 +2510,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    /* ---- LOGIN (MEMETAKAN EMAIL KE AKUN 1 ATAU AKUN 2) ---- */
+    /* ---- LOGIN (MEMETAKAN EMAIL / SLOT KE AKUN 1 ATAU AKUN 2) ---- */
     if (req.method === "POST" && pathname === "/api/login") {
       const body = await readJsonBody(req);
       const email = String(body.email || "").trim().toLowerCase();
       const password = String(body.password || "");
-      const requestedSlot = body.accountId ? normalizeAccountId(body.accountId) : null;
+      const requestedSlot = body.accountId ? normalizeAccountIdStrict(body.accountId) : "";
 
       let matchedProfile = null;
       for (const slot of ACCOUNT_SLOTS) {
@@ -2513,6 +2546,142 @@ const server = http.createServer(async (req, res) => {
     }
 
     const body = req.method === "POST" ? await readJsonBody(req) : {};
+
+    /* ---- MT5 BRIDGE ENDPOINTS (WAJIB IDENTITAS AKUN 1 ATAU AKUN 2) ---- */
+    if (req.method === "POST" && pathname.startsWith("/api/mt5/")) {
+      const bridgeCheck = resolveBridgeAccountAndToken(req, body, parsedUrl);
+      if (!bridgeCheck.ok) {
+        writeVpsLog("WARN", "MT5_BRIDGE", bridgeCheck.reason, { path: pathname });
+        return sendJson(res, 400, { ok: false, message: bridgeCheck.reason });
+      }
+
+      const mt5AccountId = bridgeCheck.accountId;
+      const mt5Store = getStore(mt5AccountId);
+      const mt5Env = normalizeEnv(body.env || body.accountEnv || req.headers["x-account-env"] || mt5Store.state.activeEnv || "demo");
+      const acc = getSubAccount(mt5AccountId, mt5Env);
+      markMt5Seen(mt5AccountId, mt5Env);
+
+      if (pathname === "/api/mt5/open") {
+        if (body.openPrice !== undefined && !Number.isNaN(Number(body.openPrice)) && Number(body.openPrice) > 10) {
+          marketFeed.price = Number(Number(body.openPrice).toFixed(2));
+        }
+        const openedPos = recordMt5OpenedPosition(acc, body);
+        saveStateToDisk(mt5AccountId, true);
+        broadcastStateToClients(mt5AccountId, mt5Env, true);
+        return sendJson(res, 200, { ok: true, accountId: mt5AccountId, position: openedPos, ...buildStateResponsePayload(mt5AccountId, mt5Env) });
+      }
+
+      if (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick") {
+        const confirmedClosed = processMt5CloseConfirmations(acc, body);
+        const syncedPos = syncMt5LivePositions(acc, body);
+
+        if (body.spreadPips !== undefined && !Number.isNaN(Number(body.spreadPips))) {
+          const sp = Number(body.spreadPips);
+          acc.currentSpreadPips = sp;
+          acc.spreadBySymbol = { [FOCUSED_SYMBOL]: sp };
+        }
+        if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
+          applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
+        }
+        if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
+          const feedLabel = String(body.source || `MT5_${mt5AccountId.toUpperCase()}_LIVE`).trim();
+          applyIncomingPrice(Number(body.price), feedLabel, {
+            accountId: mt5AccountId,
+            env: mt5Env,
+            bid: body.bid,
+            ask: body.ask,
+            usdPerPointPerLot: body.usdPerPointPerLot,
+          });
+        } else {
+          monitorAllAccountsPositions();
+          refreshOpenPositionsMetrics(acc);
+          saveStateToDisk(mt5AccountId, confirmedClosed || syncedPos);
+          broadcastStateToClients(mt5AccountId, mt5Env, confirmedClosed || syncedPos);
+        }
+
+        const queuedCommands = Array.isArray(mt5Store.pendingMt5Commands[mt5Env]) ? [...mt5Store.pendingMt5Commands[mt5Env]] : [];
+        mt5Store.pendingMt5Commands[mt5Env] = [];
+
+        return sendJson(res, 200, {
+          ok: true,
+          accountId: mt5AccountId,
+          symbol: FOCUSED_SYMBOL,
+          timeframe: LOCKED_TF,
+          broker: "exness",
+          env: mt5Env,
+          feedSource: marketFeed.liveFeedSource,
+          balance: acc.balance,
+          equity: acc.equity,
+          livePrice: getCurrentPrice(),
+          aiEvaluation: getSymbolEval(),
+          commands: queuedCommands,
+          needHistory: !marketFeed.barsAreReal,
+        });
+      }
+
+      if (pathname === "/api/mt5/modify-confirm") {
+        const ticketNum = Number(body.ticket || 0);
+        const orderId = String(body.orderId || "").trim();
+        const pos = acc.openPositions.find(
+          (p) =>
+            p &&
+            ((ticketNum > 0 && String(p.ticket || p.mt5Ticket || "") === String(ticketNum)) ||
+              (orderId && String(p.id) === orderId))
+        );
+
+        if (pos && body.newSl !== undefined && Number(body.newSl) > 0) {
+          const confirmedSl = Number(Number(body.newSl).toFixed(2));
+          pos.slCurrent = confirmedSl;
+          pos.lastLockedSl = confirmedSl;
+          const baseLock = String(body.lockStatus || pos.lockStatus || "PROFIT_LOCKED").replace(/\s*\(WAIT_MT5\)/g, "");
+          pos.lockStatus = `${baseLock} CONFIRMED`;
+          saveStateToDisk(mt5AccountId, true);
+          broadcastStateToClients(mt5AccountId, mt5Env, true);
+        }
+
+        return sendJson(res, 200, { ok: true, accountId: mt5AccountId });
+      }
+
+      if (pathname === "/api/mt5/close-confirm") {
+        const confirmedClosed = processMt5CloseConfirmations(acc, body);
+        if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
+          applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
+        }
+
+        saveStateToDisk(mt5AccountId, true);
+        broadcastStateToClients(mt5AccountId, mt5Env, true);
+        return sendJson(res, 200, { ok: true, accountId: mt5AccountId, confirmedClosed, ...buildStateResponsePayload(mt5AccountId, mt5Env) });
+      }
+
+      if (pathname === "/api/mt5/history") {
+        const src = Array.isArray(body.bars) ? body.bars : [];
+        const clean = src
+          .map((b) => ({
+            time: Math.floor(Number(b.time)),
+            open: Number(Number(b.open).toFixed(2)),
+            high: Number(Number(b.high).toFixed(2)),
+            low: Number(Number(b.low).toFixed(2)),
+            close: Number(Number(b.close).toFixed(2)),
+          }))
+          .filter((b) => [b.time, b.open, b.high, b.low, b.close].every(Number.isFinite) && b.time > 0 && b.low > 10 && b.high >= b.low)
+          .sort((a, b) => a.time - b.time)
+          .slice(-200);
+
+        if (clean.length < 30) {
+          return sendJson(res, 400, { ok: false, message: "Candle terlalu sedikit atau tidak valid", received: src.length });
+        }
+
+        marketFeed.bars = clean;
+        marketFeed.barsAreReal = true;
+        const lastClose = clean[clean.length - 1].close;
+        marketFeed.aiEvaluation = evaluateM5ScalpSetup(clean, lastClose);
+        for (const slotId of ACCOUNT_SLOTS) {
+          broadcastStateToClients(slotId, null, true);
+        }
+        return sendJson(res, 200, { ok: true, accountId: mt5AccountId, count: clean.length });
+      }
+    }
+
     const accountId = resolveRequestAccountId(req, parsedUrl, body);
     const store = getStore(accountId);
     const targetEnv = resolveRequestEnv(accountId, req, parsedUrl, body);
@@ -2786,166 +2955,6 @@ const server = http.createServer(async (req, res) => {
       saveStateToDisk(accountId, true);
       broadcastStateToClients(accountId, targetEnv, true);
       return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(accountId, targetEnv) });
-    }
-
-    /* ---- MT5 BRIDGE ENDPOINTS (TERISOLASI PER AKUN 1 / AKUN 2) ---- */
-    if (req.method === "POST" && pathname === "/api/mt5/open") {
-      if (!isBridgeTokenValid(req, body, accountId)) {
-        return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
-      }
-      const acc = getSubAccount(accountId, targetEnv);
-      store.lastMt5HeartbeatAt[targetEnv] = Date.now();
-      store.lastMt5SymbolTickAt = Date.now();
-
-      if (body.openPrice !== undefined && !Number.isNaN(Number(body.openPrice)) && Number(body.openPrice) > 10) {
-        marketFeed.price = Number(Number(body.openPrice).toFixed(2));
-      }
-
-      const openedPos = recordMt5OpenedPosition(acc, body);
-      saveStateToDisk(accountId, true);
-      broadcastStateToClients(accountId, targetEnv, true);
-
-      return sendJson(res, 200, { ok: true, position: openedPos, ...buildStateResponsePayload(accountId, targetEnv) });
-    }
-
-    if (req.method === "POST" && (pathname === "/api/mt5/heartbeat" || pathname === "/api/mt5/tick")) {
-      if (!isBridgeTokenValid(req, body, accountId)) {
-        return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
-      }
-
-      const acc = getSubAccount(accountId, targetEnv);
-      store.lastMt5HeartbeatAt[targetEnv] = Date.now();
-      store.lastMt5SymbolTickAt = Date.now();
-
-      const confirmedClosed = processMt5CloseConfirmations(acc, body);
-      const syncedPos = syncMt5LivePositions(acc, body);
-
-      if (body.spreadPips !== undefined && !Number.isNaN(Number(body.spreadPips))) {
-        const sp = Number(body.spreadPips);
-        acc.currentSpreadPips = sp;
-        acc.spreadBySymbol = { [FOCUSED_SYMBOL]: sp };
-      }
-      if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
-        applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
-      }
-      if (body.price !== undefined && !Number.isNaN(Number(body.price))) {
-        const feedLabel = String(body.source || `MT5_${accountId.toUpperCase()}_LIVE`).trim();
-        applyIncomingPrice(Number(body.price), feedLabel, {
-          accountId,
-          env: targetEnv,
-          bid: body.bid,
-          ask: body.ask,
-          usdPerPointPerLot: body.usdPerPointPerLot,
-        });
-      } else {
-        monitorAllAccountsPositions();
-        refreshOpenPositionsMetrics(acc);
-        if (confirmedClosed || syncedPos) {
-          saveStateToDisk(accountId, true);
-        }
-        broadcastStateToClients(accountId, targetEnv, confirmedClosed || syncedPos);
-      }
-
-      const queuedCommands = Array.isArray(store.pendingMt5Commands[targetEnv]) ? [...store.pendingMt5Commands[targetEnv]] : [];
-      store.pendingMt5Commands[targetEnv] = [];
-
-      return sendJson(res, 200, {
-        ok: true,
-        accountId,
-        symbol: FOCUSED_SYMBOL,
-        timeframe: LOCKED_TF,
-        broker: "exness",
-        env: targetEnv,
-        feedSource: marketFeed.liveFeedSource,
-        balance: acc.balance,
-        equity: acc.equity,
-        livePrice: getCurrentPrice(),
-        aiEvaluation: getSymbolEval(),
-        commands: queuedCommands,
-        needHistory: !marketFeed.barsAreReal,
-      });
-    }
-
-    if (req.method === "POST" && pathname === "/api/mt5/modify-confirm") {
-      if (!isBridgeTokenValid(req, body, accountId)) {
-        return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
-      }
-
-      const acc = getSubAccount(accountId, targetEnv);
-      store.lastMt5HeartbeatAt[targetEnv] = Date.now();
-      store.lastMt5SymbolTickAt = Date.now();
-
-      const ticketNum = Number(body.ticket || 0);
-      const orderId = String(body.orderId || "").trim();
-      const pos = acc.openPositions.find(
-        (p) =>
-          p &&
-          ((ticketNum > 0 && String(p.ticket || p.mt5Ticket || "") === String(ticketNum)) ||
-            (orderId && String(p.id) === orderId))
-      );
-
-      if (pos && body.newSl !== undefined && Number(body.newSl) > 0) {
-        const confirmedSl = Number(Number(body.newSl).toFixed(2));
-        pos.slCurrent = confirmedSl;
-        pos.lastLockedSl = confirmedSl;
-        const baseLock = String(body.lockStatus || pos.lockStatus || "PROFIT_LOCKED").replace(/\s*\(WAIT_MT5\)/g, "");
-        pos.lockStatus = `${baseLock} CONFIRMED`;
-        saveStateToDisk(accountId, true);
-        broadcastStateToClients(accountId, targetEnv, true);
-      }
-
-      return sendJson(res, 200, { ok: true, accountId });
-    }
-
-    if (req.method === "POST" && pathname === "/api/mt5/close-confirm") {
-      if (!isBridgeTokenValid(req, body, accountId)) {
-        return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
-      }
-
-      const acc = getSubAccount(accountId, targetEnv);
-      store.lastMt5HeartbeatAt[targetEnv] = Date.now();
-      store.lastMt5SymbolTickAt = Date.now();
-
-      const confirmedClosed = processMt5CloseConfirmations(acc, body);
-      if (body.balance !== undefined && !Number.isNaN(Number(body.balance))) {
-        applyBrokerBalanceSync(acc, Number(body.balance), body.equity);
-      }
-
-      saveStateToDisk(accountId, true);
-      broadcastStateToClients(accountId, targetEnv, true);
-      return sendJson(res, 200, { ok: true, confirmedClosed, ...buildStateResponsePayload(accountId, targetEnv) });
-    }
-
-    if (req.method === "POST" && pathname === "/api/mt5/history") {
-      if (!isBridgeTokenValid(req, body, accountId)) {
-        return sendJson(res, 401, { ok: false, message: "Bridge token tidak valid" });
-      }
-
-      const src = Array.isArray(body.bars) ? body.bars : [];
-      const clean = src
-        .map((b) => ({
-          time: Math.floor(Number(b.time)),
-          open: Number(Number(b.open).toFixed(2)),
-          high: Number(Number(b.high).toFixed(2)),
-          low: Number(Number(b.low).toFixed(2)),
-          close: Number(Number(b.close).toFixed(2)),
-        }))
-        .filter((b) => [b.time, b.open, b.high, b.low, b.close].every(Number.isFinite) && b.time > 0 && b.low > 10 && b.high >= b.low)
-        .sort((a, b) => a.time - b.time)
-        .slice(-200);
-
-      if (clean.length < 30) {
-        return sendJson(res, 400, { ok: false, message: "Candle terlalu sedikit atau tidak valid", received: src.length });
-      }
-
-      marketFeed.bars = clean;
-      marketFeed.barsAreReal = true;
-      const lastClose = clean[clean.length - 1].close;
-      marketFeed.aiEvaluation = evaluateM5ScalpSetup(clean, lastClose);
-      for (const slotId of ACCOUNT_SLOTS) {
-        broadcastStateToClients(slotId, null, true);
-      }
-      return sendJson(res, 200, { ok: true, count: clean.length });
     }
 
     return sendJson(res, 404, { ok: false, message: "Endpoint tidak ditemukan" });

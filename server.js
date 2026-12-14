@@ -9,7 +9,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 68);
+const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 60);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
 const SERVER_AUTO_OPEN = String(process.env.SERVER_AUTO_OPEN || "true").trim().toLowerCase() === "true";
 const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));

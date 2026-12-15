@@ -9,7 +9,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 60);
+const MIN_AI_SCORE = Number(process.env.MIN_AI_SCORE || 68);
 const MT5_BRIDGE_TOKEN = String(process.env.MT5_BRIDGE_TOKEN || "").trim();
 const SERVER_AUTO_OPEN = String(process.env.SERVER_AUTO_OPEN || "true").trim().toLowerCase() === "true";
 const DISK_SAVE_THROTTLE_MS = Math.max(1000, Number(process.env.DISK_SAVE_THROTTLE_MS || 5000));
@@ -220,7 +220,7 @@ function createDefaultEvaluation(priceOverride = null) {
     timeframe: LOCKED_TF,
     score: 50,
     decision: "SKIP",
-    setupType: "M5 SMART SCALP V4 HARD-GATE",
+    setupType: "M5 SMART SCALP V4.1 BALANCED",
     side: "BUY",
     entryPrice: p,
     price: p,
@@ -230,9 +230,9 @@ function createDefaultEvaluation(priceOverride = null) {
     adx: 0,
     atr: 0,
     recommendedSlPips: XAU_SPEC.defaultSlPips,
-    engine: GEMINI_API_KEY ? `SMART_HYBRID_V4 (${GEMINI_MODEL})` : "SMART_SCALP_V4_HARDGATE",
+    engine: GEMINI_API_KEY ? `SMART_HYBRID_V4_1 (${GEMINI_MODEL})` : "SMART_SCALP_V4_1_BALANCED",
     reasons: [
-      { type: "pro", text: `Menunggu konfirmasi break candle M5 + MTF (${FOCUSED_SYMBOL})` },
+      { type: "pro", text: `Menunggu pullback EMA9/21 atau breakout M5 (${FOCUSED_SYMBOL})` },
       { type: "pro", text: `Ambang skor AI scalping: ${MIN_AI_SCORE}/100` },
     ],
   };
@@ -892,7 +892,7 @@ function applyBrokerBalanceSync(acc, incomingBalance, incomingEquity = null) {
   }
 }
 
-/* ================= INDIKATOR SCALPING V4 (PRICE-ACTION HARD GATE + ATR-SL) ================= */
+/* ================= INDIKATOR SCALPING V4.1 BALANCED (PULLBACK + BREAKOUT) ================= */
 function calcEma(values, period) {
   if (!Array.isArray(values) || values.length === 0) return 0;
   const k = 2 / (period + 1);
@@ -1041,8 +1041,8 @@ function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
 
   const m15Bull = m15Ema9 >= m15Ema21;
   const h1Bull = h1Ema9 >= h1Ema21;
-  const m5Bull = ema9 > ema21 + 0.05;
-  const m5Bear = ema9 < ema21 - 0.05;
+  const m5Bull = ema9 > ema21 + 0.03;
+  const m5Bear = ema9 < ema21 - 0.03;
 
   const h1Recent = barsH1.slice(-8);
   const h1High = h1Recent.length ? Math.max(...h1Recent.map((b) => b.high)) : price + 5;
@@ -1066,7 +1066,7 @@ function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
   const isLastBear = cClose < cOpen;
   const liveMove = price - Number(liveBar.open);
 
-  // Deteksi Staircase (3 candle naik/turun berturut-turut)
+  // Deteksi Gelombang Aktif (3 candle naik/turun berturut-turut)
   const higherLows = Number(lastClosed.low) > Number(prevClosed.low) && Number(prevClosed.low) > Number(prev2Closed.low);
   const lowerHighs = Number(lastClosed.high) < Number(prevClosed.high) && Number(prevClosed.high) < Number(prev2Closed.high);
   const greenCount3 = [prev2Closed, prevClosed, lastClosed].filter((b) => Number(b.close) > Number(b.open)).length;
@@ -1082,119 +1082,141 @@ function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
   const bullLiquiditySweep = cLow < priorMinLow && cClose > priorMinLow && lowerWick >= spec.minWickSize && isLastBull;
   const bearLiquiditySweep = cHigh > priorMaxHigh && cClose < priorMaxHigh && upperWick >= spec.minWickSize && isLastBear;
 
-  // Break of Micro Structure (Harga saat ini wajib menembus High/Low candle sebelumnya)
-  const brokeMicroHigh = price > cHigh + 0.05;
-  const brokeMicroLow = price < cLow - 0.05;
+  // Jalur A: Pullback ke EMA9/21 lalu memantul searah tren
+  const inBuyPullbackZone = m5Bull && price >= ema21 - 0.45 && price <= ema9 + 0.55 && liveMove >= 0.05;
+  const inSellPullbackZone = m5Bear && price <= ema21 + 0.45 && price >= ema9 - 0.55 && liveMove <= -0.05;
+
+  // Jalur B: Breakout High/Low candle sebelumnya
+  const brokeMicroHigh = isLastBull && price > cHigh + 0.03 && liveMove > 0;
+  const brokeMicroLow = isLastBear && price < cLow - 0.03 && liveMove < 0;
 
   // 4. Market Regime
   let regime = "NORMAL";
-  if (atr < spec.minAtrDeadMarket || atrRatio < 0.55) regime = "DEAD_MARKET";
-  else if (adx >= 24 && atrRatio >= 0.95) regime = "TRENDING";
-  else if (adx < 17) regime = "CHOPPY";
+  if (atr < spec.minAtrDeadMarket || atrRatio < 0.50) regime = "DEAD_MARKET";
+  else if (adx >= 22 && atrRatio >= 0.90) regime = "TRENDING";
+  else if (adx < 16) regime = "CHOPPY";
 
-  let bullScore = 20;
-  let bearScore = 20;
+  let bullScore = 30;
+  let bearScore = 30;
   const reasonItems = [];
 
   if (regime === "DEAD_MARKET") {
     bullScore -= 35;
     bearScore -= 35;
-    reasonItems.push({ type: "contra", text: `DEAD MARKET (ATR $${atr.toFixed(2)}) — volatilitas terlalu sempit` });
+    reasonItems.push({ type: "contra", text: `DEAD MARKET (ATR $${atr.toFixed(2)})` });
   } else if (regime === "TRENDING") {
     bullScore += 10;
     bearScore += 10;
     reasonItems.push({ type: "pro", text: `Regime TRENDING (ADX ${adx} | ATR $${atr.toFixed(2)})` });
   }
 
-  // MTF Alignment (M15 & H1)
+  // Tren M5 & M15
+  if (m5Bull) {
+    bullScore += 14;
+    reasonItems.push({ type: "pro", text: `Tren M5 Bullish (EMA9 ${ema9.toFixed(2)} > EMA21 ${ema21.toFixed(2)})` });
+  }
+  if (m5Bear) {
+    bearScore += 14;
+    reasonItems.push({ type: "pro", text: `Tren M5 Bearish (EMA9 ${ema9.toFixed(2)} < EMA21 ${ema21.toFixed(2)})` });
+  }
+
   if (m15Bull && h1Bull) {
-    bullScore += 18;
-    bearScore -= 18;
+    bullScore += 16;
+    bearScore -= 12;
     reasonItems.push({ type: "pro", text: `MTF Bullish (M15 & H1 searah naik)` });
   } else if (!m15Bull && !h1Bull) {
-    bearScore += 18;
-    bullScore -= 18;
-    reasonItems.push({ type: "pro", text: `MTF Bearish (M15 & H1 searah turun)` });
-  } else {
-    reasonItems.push({ type: "contra", text: `MTF Campur (M15 ${m15Bull ? "Up" : "Down"} vs H1 ${h1Bull ? "Up" : "Down"})` });
-  }
-
-  // Pullback ke EMA9/EMA21 M5
-  if (m5Bull && price >= ema21 - 0.3 && price <= ema9 + 0.5) {
-    bullScore += 16;
-    reasonItems.push({ type: "pro", text: `Pullback sehat di zona EMA9/21 (${ema9.toFixed(2)})` });
-  }
-  if (m5Bear && price <= ema21 + 0.3 && price >= ema9 - 0.5) {
     bearScore += 16;
-    reasonItems.push({ type: "pro", text: `Pullback sehat di zona EMA9/21 (${ema9.toFixed(2)})` });
+    bullScore -= 12;
+    reasonItems.push({ type: "pro", text: `MTF Bearish (M15 & H1 searah turun)` });
+  } else if (m15Bull) {
+    bullScore += 8;
+    reasonItems.push({ type: "pro", text: `M15 Bullish (H1 transisi)` });
+  } else {
+    bearScore += 8;
+    reasonItems.push({ type: "pro", text: `M15 Bearish (H1 transisi)` });
   }
 
-  // Konfirmasi Break Struktur Mikro & Candle Solid
-  if (isLastBull && brokeMicroHigh && bodyRatio >= 0.45) {
-    bullScore += 22;
-    reasonItems.push({ type: "pro", text: `Konfirmasi BUY: Candle M5 hijau + tembus High sebelumnya (${cHigh.toFixed(2)})` });
+  // Bonus Jalur A (Pullback) atau Jalur B (Breakout)
+  let setupLabel = "M5 TREND CONTINUATION";
+  if (inBuyPullbackZone) {
+    bullScore += 20;
+    setupLabel = "M5 EMA PULLBACK BUY";
+    reasonItems.push({ type: "pro", text: `Pullback BUY di zona EMA9/21 + pantulan candle aktif` });
   }
-  if (isLastBear && brokeMicroLow && bodyRatio >= 0.45) {
+  if (inSellPullbackZone) {
+    bearScore += 20;
+    setupLabel = "M5 EMA PULLBACK SELL";
+    reasonItems.push({ type: "pro", text: `Pullback SELL di zona EMA9/21 + tekanan candle aktif` });
+  }
+
+  if (brokeMicroHigh && bodyRatio >= 0.40) {
+    bullScore += 22;
+    setupLabel = "M5 BREAKOUT BUY";
+    reasonItems.push({ type: "pro", text: `Breakout BUY tembus High candle M5 (${cHigh.toFixed(2)})` });
+  }
+  if (brokeMicroLow && bodyRatio >= 0.40) {
     bearScore += 22;
-    reasonItems.push({ type: "pro", text: `Konfirmasi SELL: Candle M5 merah + tembus Low sebelumnya (${cLow.toFixed(2)})` });
+    setupLabel = "M5 BREAKOUT SELL";
+    reasonItems.push({ type: "pro", text: `Breakout SELL tembus Low candle M5 (${cLow.toFixed(2)})` });
   }
 
   // Liquidity Sweep Bonus
   let sweepLabel = "Normal Structure";
   if (bullLiquiditySweep) {
     bullScore += 24;
+    setupLabel = "M5 BULL LIQUIDITY SWEEP";
     sweepLabel = `Bull Sweep @ ${cLow.toFixed(2)}`;
     reasonItems.push({ type: "pro", text: `Bullish Liquidity Sweep @ ${cLow.toFixed(2)}` });
   }
   if (bearLiquiditySweep) {
     bearScore += 24;
+    setupLabel = "M5 BEAR LIQUIDITY SWEEP";
     sweepLabel = `Bear Sweep @ ${cHigh.toFixed(2)}`;
     reasonItems.push({ type: "pro", text: `Bearish Liquidity Sweep @ ${cHigh.toFixed(2)}` });
   }
 
   // Anti-Chasing (Terlalu jauh dari EMA9)
   const distFromEma9 = price - ema9;
-  const maxChaseStretch = Math.max(0.85, atr * 0.8);
+  const maxChaseStretch = Math.max(1.1, atr * 0.95);
   const overextendedBuy = distFromEma9 > maxChaseStretch && !bullLiquiditySweep;
   const overextendedSell = -distFromEma9 > maxChaseStretch && !bearLiquiditySweep;
 
   if (overextendedBuy) {
-    bullScore -= 30;
+    bullScore -= 28;
     reasonItems.push({ type: "contra", text: `Overextended BUY (+$${distFromEma9.toFixed(2)} di atas EMA9)` });
   }
   if (overextendedSell) {
-    bearScore -= 30;
+    bearScore -= 28;
     reasonItems.push({ type: "contra", text: `Overextended SELL (-$${Math.abs(distFromEma9).toFixed(2)} di bawah EMA9)` });
   }
 
   // Anti-FOMO dekat H1 High/Low
-  if (price >= h1High - 0.65) {
-    bullScore -= 24;
+  if (price >= h1High - 0.50) {
+    bullScore -= 20;
     reasonItems.push({ type: "contra", text: `Dekat resistance H1 (${h1High.toFixed(2)})` });
   }
-  if (price <= h1Low + 0.65) {
-    bearScore -= 24;
+  if (price <= h1Low + 0.50) {
+    bearScore -= 20;
     reasonItems.push({ type: "contra", text: `Dekat support H1 (${h1Low.toFixed(2)})` });
   }
 
-  // ================= HARD VETO GATES (ANTI-ENTRY MELAWAN GELOMBANG) =================
+  // ================= HARD VETO GATES (ANTI-MELAWAN GELOMBANG, TAPI IZINKAN PULLBACK & BREAKOUT) =================
+  const hasValidBuyTrigger = inBuyPullbackZone || brokeMicroHigh || bullLiquiditySweep;
+  const hasValidSellTrigger = inSellPullbackZone || brokeMicroLow || bearLiquiditySweep;
+
   let vetoBuyReason = "";
   let vetoSellReason = "";
 
-  if (!isLastBull || liveMove < 0 || !brokeMicroHigh) {
-    vetoBuyReason = `Menunggu konfirmasi candle M5 hijau & break High (${cHigh.toFixed(2)})`;
-  } else if (activeBearWave && !bullLiquiditySweep) {
+  if (!hasValidBuyTrigger) {
+    vetoBuyReason = `Menunggu pantulan EMA9 atau break High (${cHigh.toFixed(2)})`;
+  } else if (activeBearWave && !bullLiquiditySweep && !brokeMicroHigh) {
     vetoBuyReason = `Gelombang turun M5 masih aktif (${redCount3}/3 candle merah)`;
-  } else if (!m5Bull && !bullLiquiditySweep) {
-    vetoBuyReason = `Tren mikro M5 masih bearish (EMA9 < EMA21)`;
   }
 
-  if (!isLastBear || liveMove > 0 || !brokeMicroLow) {
-    vetoSellReason = `Menunggu konfirmasi candle M5 merah & break Low (${cLow.toFixed(2)})`;
-  } else if (activeBullWave && !bearLiquiditySweep) {
+  if (!hasValidSellTrigger) {
+    vetoSellReason = `Menunggu pantulan EMA9 atau break Low (${cLow.toFixed(2)})`;
+  } else if (activeBullWave && !bearLiquiditySweep && !brokeMicroLow) {
     vetoSellReason = `Gelombang naik M5 masih aktif (${greenCount3}/3 candle hijau / Higher Low)`;
-  } else if (!m5Bear && !bearLiquiditySweep) {
-    vetoSellReason = `Tren mikro M5 masih bullish (EMA9 > EMA21)`;
   }
 
   // Self-Learning Jam WIB
@@ -1213,7 +1235,7 @@ function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
   }
 
   const rawScore = Math.max(bullScore, bearScore);
-  const score = activeVeto ? Math.min(54, Math.max(20, Math.round(rawScore))) : Math.min(95, Math.max(20, Math.round(rawScore)));
+  const score = activeVeto ? Math.min(58, Math.max(25, Math.round(rawScore))) : Math.min(95, Math.max(25, Math.round(rawScore)));
   const isOverextended = side === "BUY" ? overextendedBuy : overextendedSell;
   const isBlockedRegime = regime === "DEAD_MARKET" || isOverextended || Boolean(activeVeto);
   const decision = !isBlockedRegime && score >= MIN_AI_SCORE ? "VALID" : "SKIP";
@@ -1228,7 +1250,7 @@ function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
     timeframe: LOCKED_TF,
     score,
     decision,
-    setupType: bullLiquiditySweep || bearLiquiditySweep ? "M5 LIQUIDITY SWEEP" : "M5 CONFIRMED BREAKOUT/PULLBACK",
+    setupType: setupLabel,
     side,
     entryPrice: Number(price.toFixed(2)),
     price: Number(price.toFixed(2)),
@@ -1240,7 +1262,7 @@ function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
     regime,
     adx,
     atr,
-    engine: "SMART_SCALP_V4_HARDGATE",
+    engine: "SMART_SCALP_V4_1_BALANCED",
     ema9: Number(ema9.toFixed(2)),
     ema21: Number(ema21.toFixed(2)),
     swingHigh: Number(swingHigh.toFixed(2)),
@@ -1397,14 +1419,14 @@ async function evaluateWithGemini(bars, currentPrice, localEval, spreadPips) {
       ...localEval,
       symbol: FOCUSED_SYMBOL,
       timeframe: LOCKED_TF,
-      score: decision === "VALID" ? cleanScore : Math.min(54, cleanScore),
+      score: decision === "VALID" ? cleanScore : Math.min(58, cleanScore),
       decision,
       setupType: String(parsed.setupType || `GEMINI ${GEMINI_MODEL}`),
       side,
       entryPrice: Number(Number(currentPrice).toFixed(2)),
       price: Number(Number(currentPrice).toFixed(2)),
       trendAlignment: String(parsed.trend || localEval.trendAlignment),
-      engine: `GEMINI_V4 (${GEMINI_MODEL})`,
+      engine: `GEMINI_V4_1 (${GEMINI_MODEL})`,
       reasons: reasonsList,
     };
   } catch {
@@ -2818,7 +2840,7 @@ function buildStateResponsePayload(accountId, env, options = {}) {
     ask: acc.ask ?? marketFeed.ask ?? null,
     prices: { [FOCUSED_SYMBOL]: currentPrice },
     executionMode: EXECUTION_MODE,
-    aiEngine: GEMINI_API_KEY ? `GEMINI_V4 (${GEMINI_MODEL})` : "SMART_SCALP_V4_HARDGATE",
+    aiEngine: GEMINI_API_KEY ? `GEMINI_V4_1 (${GEMINI_MODEL})` : "SMART_SCALP_V4_1_BALANCED",
     mode: acc.isAutoExec ? "AUTO" : "MANUAL",
     paused: Boolean(acc.isPaused),
     isAutoExec: acc.isAutoExec,
@@ -3477,7 +3499,7 @@ for (const slotId of ACCOUNT_SLOTS) {
   loadAccountStateFromDisk(slotId);
 }
 
-writeVpsLog("INFO", "BOOT", `Server GOLDPILOT Smart Scalp V4 Hard-Gate berjalan di port ${PORT}`, {
+writeVpsLog("INFO", "BOOT", `Server GOLDPILOT Smart Scalp V4.1 Balanced berjalan di port ${PORT}`, {
   accounts: {
     account1: ACCOUNT_PROFILES.account1.email,
     account2: ACCOUNT_PROFILES.account2.email,

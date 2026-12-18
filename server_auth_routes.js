@@ -9,7 +9,7 @@ const path = require("path");
 const crypto = require("crypto");
 
 const USERS_FILE = path.join(__dirname, "users.json");
-const TOKEN_SECRET = process.env.AUTH_SECRET || "GANTI_DENGAN_SECRET_ACAK_YANG_PANJANG";
+const TOKEN_SECRET = process.env.AUTH_SECRET || "281107";
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
   const hash = crypto.scryptSync(String(password), salt, 64).toString("hex");
@@ -49,8 +49,8 @@ function loadUsers() {
         id: "u_admin_seed",
         username: "admin",
         passwordHash: hashPassword("admin123"),
-        role: "trader", // "viewer" | "trader"
-        vpsUrl: "http://IP_VPS_KAMU:3000",
+        role: "trader",
+        vpsUrl: "https://github-e1wji6.helipod.app/",
         createdAt: new Date().toISOString(),
       },
     ];

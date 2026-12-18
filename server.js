@@ -489,6 +489,75 @@ const accountStores = {
 
 const activeAuthTokens = new Map();
 
+/* ================= WEB ADMIN PASSWORD & FLUTTER APP ACCOUNTS ================= */
+const APP_USERS_FILE = path.join(DATA_DIR, "app-users.json");
+const WEB_ADMIN_PASSWORD = String(process.env.WEB_ADMIN_PASSWORD || "admin123").trim();
+const AUTH_TOKEN_SECRET = String(process.env.AUTH_SECRET || "goldpilot_secret_change_me").trim();
+
+function hashAppPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
+  const hash = crypto.scryptSync(String(password), salt, 64).toString("hex");
+  return `${salt}:${hash}`;
+}
+
+function verifyAppPassword(password, stored) {
+  const [salt, key] = String(stored || "").split(":");
+  if (!salt || !key) return false;
+  const derived = crypto.scryptSync(String(password), salt, 64);
+  const storedBuf = Buffer.from(key, "hex");
+  if (derived.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(derived, storedBuf);
+}
+
+function signAuthToken(payload) {
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = crypto.createHmac("sha256", AUTH_TOKEN_SECRET).update(body).digest("base64url");
+  return `${body}.${sig}`;
+}
+
+function verifyAuthToken(token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  const expected = crypto.createHmac("sha256", AUTH_TOKEN_SECRET).update(body).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    return JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function getBearerToken(req) {
+  const auth = String(req.headers["authorization"] || "").trim();
+  return auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+}
+
+function isWebAdminAuthorized(req) {
+  const decoded = verifyAuthToken(getBearerToken(req));
+  return Boolean(decoded && decoded.scope === "web_admin");
+}
+
+function loadAppUsers() {
+  try {
+    if (!fs.existsSync(APP_USERS_FILE)) {
+      fs.mkdirSync(path.dirname(APP_USERS_FILE), { recursive: true });
+      fs.writeFileSync(APP_USERS_FILE, JSON.stringify([], null, 2), "utf8");
+      return [];
+    }
+    const parsed = JSON.parse(fs.readFileSync(APP_USERS_FILE, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAppUsers(users) {
+  fs.mkdirSync(path.dirname(APP_USERS_FILE), { recursive: true });
+  fs.writeFileSync(APP_USERS_FILE, JSON.stringify(users, null, 2), "utf8");
+}
+
 function issueSessionToken(accountId, email) {
   const token = crypto.randomBytes(24).toString("hex");
   activeAuthTokens.set(token, {
@@ -2997,7 +3066,7 @@ function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Id, X-Account-Env, X-User-Email, X-Symbol, X-Bridge-Token",
   });
   res.end(JSON.stringify(payload));
@@ -3043,7 +3112,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Broker-Name, X-Account-Id, X-Account-Env, X-User-Email, X-Symbol, X-Bridge-Token",
     });
     res.end();
@@ -3096,7 +3165,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, message: "Email, password, atau pilihan akun tidak sesuai" });
     }
 
-    const body = req.method === "POST" ? await readJsonBody(req) : {};
+    const body = (req.method === "POST" || req.method === "PATCH") ? await readJsonBody(req) : {};
 
     /* ---- MT5 BRIDGE ENDPOINTS ---- */
     if (req.method === "POST" && pathname.startsWith("/api/mt5/")) {
@@ -3460,6 +3529,157 @@ const server = http.createServer(async (req, res) => {
       saveStateToDisk(accountId, true);
       broadcastStateToClients(accountId, targetEnv, true);
       return sendJson(res, 200, { ok: true, importedCount: normalized.length, ...buildStateResponsePayload(accountId, targetEnv) });
+    }
+
+    /* ---- WEB ADMIN LOGIN (SANDI MASUK DASHBOARD) ---- */
+    if (req.method === "POST" && pathname === "/api/web-admin/login") {
+      const incoming = String(body.password || "");
+      const a = Buffer.from(incoming);
+      const b = Buffer.from(WEB_ADMIN_PASSWORD);
+      const valid = a.length === b.length && crypto.timingSafeEqual(a, b);
+      if (!valid) {
+        writeVpsLog("WARN", "WEB_ADMIN", "Sandi dashboard web salah");
+        return sendJson(res, 401, { ok: false, message: "Sandi salah." });
+      }
+      const token = signAuthToken({ scope: "web_admin", iat: Date.now() });
+      writeVpsLog("INFO", "WEB_ADMIN", "Login dashboard web berhasil");
+      return sendJson(res, 200, { ok: true, token });
+    }
+
+    /* ---- STATUS SISTEM (DILINDUNGI SANDI WEB ADMIN) ---- */
+    if (req.method === "GET" && pathname === "/api/web-admin/status") {
+      if (!isWebAdminAuthorized(req)) {
+        return sendJson(res, 401, { ok: false, message: "Sesi web admin tidak valid." });
+      }
+      const mem = process.memoryUsage();
+      const users = loadAppUsers();
+      return sendJson(res, 200, {
+        ok: true,
+        uptimeSec: Math.floor(process.uptime()),
+        rssMb: Number((mem.rss / 1024 / 1024).toFixed(1)),
+        heapUsedMb: Number((mem.heapUsed / 1024 / 1024).toFixed(1)),
+        wsClients: wss && wss.clients ? wss.clients.size : 0,
+        feedSource: marketFeed.liveFeedSource,
+        livePrice: getCurrentPrice(),
+        barsCount: Array.isArray(marketFeed.bars) ? marketFeed.bars.length : 0,
+        barsAreReal: marketFeed.barsAreReal,
+        totalAppUsers: users.length,
+        traderCount: users.filter((u) => u.role === "trader").length,
+        viewerCount: users.filter((u) => u.role !== "trader").length,
+        mt5: {
+          account1: {
+            demo: isMt5Connected("account1", "demo"),
+            real: isMt5Connected("account1", "real"),
+          },
+          account2: {
+            demo: isMt5Connected("account2", "demo"),
+            real: isMt5Connected("account2", "real"),
+          },
+        },
+        serverTimeWib: getTimestampWibFull(),
+      });
+    }
+
+    /* ---- LOGIN & VERIFIKASI AKUN APLIKASI FLUTTER ---- */
+    if (req.method === "POST" && pathname === "/api/auth/login") {
+      const users = loadAppUsers();
+      const uname = String(body.username || "").trim().toLowerCase();
+      const user = users.find((u) => u.username.toLowerCase() === uname);
+      if (!user || !verifyAppPassword(body.password, user.passwordHash)) {
+        return sendJson(res, 401, { ok: false, message: "Username atau password salah." });
+      }
+      const token = signAuthToken({ scope: "app_user", id: user.id, username: user.username, role: user.role });
+      return sendJson(res, 200, {
+        ok: true,
+        token,
+        user: {
+          id: user.id,
+          username: user.username,
+          role: user.role,
+          canTrade: user.role === "trader",
+          vpsUrl: user.vpsUrl,
+        },
+      });
+    }
+
+    if (req.method === "GET" && pathname === "/api/auth/me") {
+      const decoded = verifyAuthToken(getBearerToken(req));
+      if (!decoded || decoded.scope !== "app_user") {
+        return sendJson(res, 401, { ok: false, message: "Token tidak valid." });
+      }
+      const user = loadAppUsers().find((u) => u.id === decoded.id);
+      if (!user) return sendJson(res, 401, { ok: false, message: "Akun tidak ditemukan." });
+      return sendJson(res, 200, {
+        ok: true,
+        user: {
+          id: user.id,
+          username: user.username,
+          role: user.role,
+          canTrade: user.role === "trader",
+          vpsUrl: user.vpsUrl,
+        },
+      });
+    }
+
+    /* ---- CRUD MANAJEMEN AKUN FLUTTER (DILINDUNGI SANDI WEB ADMIN) ---- */
+    if (pathname === "/api/admin/users" || pathname.startsWith("/api/admin/users/")) {
+      if (!isWebAdminAuthorized(req)) {
+        return sendJson(res, 401, { ok: false, message: "Akses ditolak. Silakan masukkan sandi admin terlebih dahulu." });
+      }
+
+      if (req.method === "GET" && pathname === "/api/admin/users") {
+        const users = loadAppUsers().map(({ passwordHash, ...safe }) => safe);
+        return sendJson(res, 200, { ok: true, users });
+      }
+
+      if (req.method === "POST" && pathname === "/api/admin/users") {
+        const cleanUser = String(body.username || "").trim();
+        const cleanVps = String(body.vpsUrl || "").trim().replace(/\/+$/, "");
+        const cleanRole = body.role === "trader" ? "trader" : "viewer";
+        if (!cleanUser || !body.password || !cleanVps) {
+          return sendJson(res, 400, { ok: false, message: "Username, password, dan link VPS wajib diisi." });
+        }
+        const users = loadAppUsers();
+        if (users.some((u) => u.username.toLowerCase() === cleanUser.toLowerCase())) {
+          return sendJson(res, 409, { ok: false, message: "Username sudah terdaftar." });
+        }
+        const newUser = {
+          id: `u_${Date.now()}`,
+          username: cleanUser,
+          passwordHash: hashAppPassword(body.password),
+          role: cleanRole,
+          vpsUrl: cleanVps,
+          createdAt: new Date().toISOString(),
+        };
+        users.push(newUser);
+        saveAppUsers(users);
+        writeVpsLog("INFO", "APP_USERS", `Akun Flutter ditambah: ${cleanUser} (${cleanRole})`);
+        const { passwordHash, ...safe } = newUser;
+        return sendJson(res, 200, { ok: true, user: safe });
+      }
+
+      if (req.method === "PATCH" && pathname.startsWith("/api/admin/users/")) {
+        const id = decodeURIComponent(pathname.split("/").pop() || "");
+        const users = loadAppUsers();
+        const idx = users.findIndex((u) => u.id === id);
+        if (idx === -1) return sendJson(res, 404, { ok: false, message: "Akun tidak ditemukan." });
+        if (body.role) users[idx].role = body.role === "trader" ? "trader" : "viewer";
+        if (body.vpsUrl) users[idx].vpsUrl = String(body.vpsUrl).trim().replace(/\/+$/, "");
+        if (body.password) users[idx].passwordHash = hashAppPassword(body.password);
+        saveAppUsers(users);
+        const { passwordHash, ...safe } = users[idx];
+        return sendJson(res, 200, { ok: true, user: safe });
+      }
+
+      if (req.method === "DELETE" && pathname.startsWith("/api/admin/users/")) {
+        const id = decodeURIComponent(pathname.split("/").pop() || "");
+        const users = loadAppUsers();
+        const next = users.filter((u) => u.id !== id);
+        if (next.length === users.length) return sendJson(res, 404, { ok: false, message: "Akun tidak ditemukan." });
+        saveAppUsers(next);
+        writeVpsLog("INFO", "APP_USERS", `Akun Flutter dihapus: ${id}`);
+        return sendJson(res, 200, { ok: true });
+      }
     }
 
     return sendJson(res, 404, { ok: false, message: "Endpoint tidak ditemukan" });

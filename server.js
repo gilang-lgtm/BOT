@@ -1079,6 +1079,188 @@ function getSelfLearningHourAdjustment(acc, hourWib) {
   return { penalty: 0, note: "" };
 }
 
+
+/* ================= SHADOW TRACKING & FEEDBACK LOOP (V5) ================= */
+const SHADOW_TRACKING_FILE = path.join(DATA_DIR, "shadow_tracking.json");
+const MAX_SHADOW_RECORDS = 300;
+const SHADOW_MAX_BARS_M5 = 12; // 1 jam pada timeframe M5
+
+let shadowState = {
+  lastSignalBarTime: 0,
+  lastEvaluatedBarTime: 0,
+  records: [],
+};
+
+function loadShadowTracking() {
+  try {
+    if (fs.existsSync(SHADOW_TRACKING_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(SHADOW_TRACKING_FILE, "utf8"));
+      if (raw && Array.isArray(raw.records)) {
+        shadowState = {
+          lastSignalBarTime: Number(raw.lastSignalBarTime || 0),
+          lastEvaluatedBarTime: Number(raw.lastEvaluatedBarTime || 0),
+          records: raw.records.slice(-MAX_SHADOW_RECORDS),
+        };
+      }
+    }
+  } catch (e) {
+    console.warn("Gagal memuat shadow_tracking.json:", e.message);
+  }
+}
+
+let shadowSaveTimer = null;
+function saveShadowTracking(force = false) {
+  const flush = () => {
+    try {
+      fs.writeFileSync(SHADOW_TRACKING_FILE, JSON.stringify(shadowState, null, 2), "utf8");
+    } catch {}
+  };
+  if (force) {
+    if (shadowSaveTimer) clearTimeout(shadowSaveTimer);
+    shadowSaveTimer = null;
+    flush();
+    return;
+  }
+  if (shadowSaveTimer) return;
+  shadowSaveTimer = setTimeout(() => {
+    shadowSaveTimer = null;
+    flush();
+  }, 4000);
+}
+
+function getSessionLabelFromWibHour(h) {
+  if (h >= 19 && h < 23) return "LDN-NY";
+  if (h >= 14 && h < 19) return "LONDON";
+  if (h >= 23 || h < 3) return "NY";
+  return "ASIA";
+}
+
+function getScoreBucket(score) {
+  if (score >= 80) return "80+";
+  if (score >= 70) return "70-79";
+  return "60-69";
+}
+
+function recordShadowSignalIfNeeded(evalObj, confirmedBarTime) {
+  if (!evalObj || !confirmedBarTime) return;
+  if (evalObj.decision !== "VALID" || Number(evalObj.score || 0) < 60) return;
+  if (shadowState.lastSignalBarTime === confirmedBarTime) return;
+
+  const side = evalObj.side === "SELL" ? "SELL" : "BUY";
+  const entryPrice = Number(evalObj.entryPrice || evalObj.price || 0);
+  const slPips = Number(evalObj.swingSlPips || evalObj.recommendedSlPips || 25);
+  const tpPips = Math.round(slPips * 1.8);
+  if (entryPrice <= 10 || slPips <= 0) return;
+
+  const slPrice = Number((side === "BUY" ? entryPrice - slPips * 0.1 : entryPrice + slPips * 0.1).toFixed(2));
+  const tpPrice = Number((side === "BUY" ? entryPrice + tpPips * 0.1 : entryPrice - tpPips * 0.1).toFixed(2));
+
+  shadowState.lastSignalBarTime = confirmedBarTime;
+  shadowState.records.push({
+    id: `sh_${confirmedBarTime}_${side}`,
+    barTime: confirmedBarTime,
+    createdAt: new Date().toISOString(),
+    side,
+    score: Math.round(Number(evalObj.score || 0)),
+    scoreBucket: getScoreBucket(Number(evalObj.score || 0)),
+    session: getSessionLabelFromWibHour(getNowHourWib()),
+    pattern: String(evalObj.candlePattern || "NONE"),
+    m15Structure: String(evalObj.m15Structure || "RANGE"),
+    entryPrice,
+    slPrice,
+    tpPrice,
+    slPips,
+    tpPips,
+    barsElapsed: 0,
+    status: "PENDING",
+    outcomePips: 0,
+    resolvedAt: null,
+  });
+  if (shadowState.records.length > MAX_SHADOW_RECORDS) {
+    shadowState.records = shadowState.records.slice(-MAX_SHADOW_RECORDS);
+  }
+  saveShadowTracking(false);
+}
+
+function updateShadowTrackingOnPrice(cleanPrice, currentBarTime) {
+  let changed = false;
+  const isNewBar = currentBarTime > 0 && currentBarTime > shadowState.lastEvaluatedBarTime;
+  if (isNewBar) shadowState.lastEvaluatedBarTime = currentBarTime;
+
+  for (const r of shadowState.records) {
+    if (r.status !== "PENDING") continue;
+    if (isNewBar && currentBarTime > r.barTime) {
+      r.barsElapsed = Number(r.barsElapsed || 0) + 1;
+      changed = true;
+    }
+
+    const isBuy = r.side === "BUY";
+    const hitTp = isBuy ? cleanPrice >= r.tpPrice : cleanPrice <= r.tpPrice;
+    const hitSl = isBuy ? cleanPrice <= r.slPrice : cleanPrice >= r.slPrice;
+
+    if (hitTp) {
+      r.status = "WIN";
+      r.outcomePips = Number(r.tpPips);
+      r.resolvedAt = new Date().toISOString();
+      changed = true;
+    } else if (hitSl) {
+      r.status = "LOSS";
+      r.outcomePips = -Number(r.slPips);
+      r.resolvedAt = new Date().toISOString();
+      changed = true;
+    } else if (r.barsElapsed >= SHADOW_MAX_BARS_M5) {
+      const diffPips = Number((((isBuy ? cleanPrice - r.entryPrice : r.entryPrice - cleanPrice) / 0.1)).toFixed(1));
+      r.status = diffPips >= 0 ? "EXPIRED_WIN" : "EXPIRED_LOSS";
+      r.outcomePips = diffPips;
+      r.resolvedAt = new Date().toISOString();
+      changed = true;
+    }
+  }
+  if (changed) saveShadowTracking(false);
+}
+
+function buildBucketStats(records, keyFn) {
+  const map = {};
+  for (const r of records) {
+    if (r.status === "PENDING") continue;
+    const k = keyFn(r);
+    if (!map[k]) map[k] = { key: k, total: 0, wins: 0, losses: 0, netPips: 0 };
+    map[k].total += 1;
+    if (r.status === "WIN" || r.status === "EXPIRED_WIN") map[k].wins += 1;
+    else map[k].losses += 1;
+    map[k].netPips = Number((map[k].netPips + Number(r.outcomePips || 0)).toFixed(1));
+  }
+  return Object.values(map).map((b) => ({
+    ...b,
+    winRate: b.total > 0 ? Number(((b.wins / b.total) * 100).toFixed(1)) : 0,
+  }));
+}
+
+function getShadowTrackingStats() {
+  const recs = shadowState.records || [];
+  const pending = recs.filter((r) => r.status === "PENDING").length;
+  const resolved = recs.filter((r) => r.status !== "PENDING");
+  const wins = resolved.filter((r) => r.status === "WIN" || r.status === "EXPIRED_WIN").length;
+  const losses = resolved.length - wins;
+  const netPips = Number(resolved.reduce((acc, r) => acc + Number(r.outcomePips || 0), 0).toFixed(1));
+
+  return {
+    total: recs.length,
+    pending,
+    resolved: resolved.length,
+    wins,
+    losses,
+    winRate: resolved.length > 0 ? Number(((wins / resolved.length) * 100).toFixed(1)) : 0,
+    netPips,
+    byScoreBucket: buildBucketStats(resolved, (r) => r.scoreBucket || "60-69"),
+    bySession: buildBucketStats(resolved, (r) => r.session || "ASIA"),
+    byPattern: buildBucketStats(resolved, (r) => r.pattern || "NONE"),
+    recent: recs.slice(-15).reverse(),
+  };
+}
+
+loadShadowTracking();
+
 function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
   const spec = XAU_SPEC;
   const safeBars = Array.isArray(bars) ? bars : [];
@@ -1133,6 +1315,52 @@ function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
   const isLastBull = cClose >= cOpen;
   const isLastBear = cClose < cOpen;
   const liveMove = price - Number(liveBar.open);
+  const confirmedBarTime = Number(lastClosed.time || 0);
+
+  // Rasio Wick-to-Body & Pola Candle Terkonfirmasi (Anti-Repaint pada close candle)
+  const cBody = Math.abs(cClose - cOpen);
+  const cRange = Math.max(cHigh - cLow, 0.01);
+  const bodyRatio = cBody / cRange;
+  const lowerWickRatio = cBody > 0.01 ? lowerWick / cBody : (lowerWick > 0.2 ? 9.9 : 0);
+  const upperWickRatio = cBody > 0.01 ? upperWick / cBody : (upperWick > 0.2 ? 9.9 : 0);
+
+  const pOpen = Number(prevClosed.open);
+  const pClose = Number(prevClosed.close);
+  const pHigh = Number(prevClosed.high);
+  const pLow = Number(prevClosed.low);
+  const pBodyMin = Math.min(pOpen, pClose);
+  const pBodyMax = Math.max(pOpen, pClose);
+  const cBodyMin = Math.min(cOpen, cClose);
+  const cBodyMax = Math.max(cOpen, cClose);
+
+  const p2High = Number(prev2Closed.high);
+  const p2Low = Number(prev2Closed.low);
+
+  const isDoji = bodyRatio <= 0.12 && cRange >= 0.15;
+  const isBullPinBar = !isDoji && lowerWickRatio >= 2.0 && (lowerWick / cRange) >= 0.55 && cClose >= cLow + cRange * 0.55;
+  const isBearPinBar = !isDoji && upperWickRatio >= 2.0 && (upperWick / cRange) >= 0.55 && cClose <= cHigh - cRange * 0.55;
+  const isBullEngulfing = pClose < pOpen && isLastBull && cBody > Math.abs(pClose - pOpen) && cBodyMin <= pBodyMin && cBodyMax >= pBodyMax;
+  const isBearEngulfing = pClose > pOpen && isLastBear && cBody > Math.abs(pClose - pOpen) && cBodyMax >= pBodyMax && cBodyMin <= pBodyMin;
+  const prevWasInsideBar = pHigh <= p2High && pLow >= p2Low;
+  const isInsideBreakBull = prevWasInsideBar && cClose > p2High && isLastBull;
+  const isInsideBreakBear = prevWasInsideBar && cClose < p2Low && isLastBear;
+
+  let candlePattern = "NONE";
+  if (isBullEngulfing) candlePattern = "ENGULFING_BULL";
+  else if (isBearEngulfing) candlePattern = "ENGULFING_BEAR";
+  else if (isBullPinBar) candlePattern = "PIN_BAR_BULL";
+  else if (isBearPinBar) candlePattern = "PIN_BAR_BEAR";
+  else if (isInsideBreakBull) candlePattern = "INSIDE_BAR_BREAK_BULL";
+  else if (isInsideBreakBear) candlePattern = "INSIDE_BAR_BREAK_BEAR";
+  else if (isDoji) candlePattern = "DOJI";
+
+  // M15 Structure Bias (Break of Structure sederhana)
+  const m15Recent = barsM15.slice(-7, -1);
+  const m15SwingHigh = m15Recent.length ? Math.max(...m15Recent.map((b) => Number(b.high))) : price + 2;
+  const m15SwingLow = m15Recent.length ? Math.min(...m15Recent.map((b) => Number(b.low))) : price - 2;
+  let m15Structure = "RANGE";
+  if (cClose > m15SwingHigh) m15Structure = "BOS_BULL";
+  else if (cClose < m15SwingLow) m15Structure = "BOS_BEAR";
 
   // Deteksi Gelombang Kuat Berlawanan (3 candle searah berturut-turut)
   const greenCount3 = [prev2Closed, prevClosed, lastClosed].filter((b) => Number(b.close) > Number(b.open)).length;
@@ -1279,6 +1507,42 @@ function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
     reasonItems.push({ type: "contra", text: `Dekat support H1 (${h1Low.toFixed(2)})` });
   }
 
+  // Bobot Pola Candle Terkonfirmasi (V5 Anti-Repaint)
+  if (isBullEngulfing) {
+    bullScore += 14;
+    reasonItems.push({ type: "pro", text: `Bullish Engulfing terkonfirmasi close M5` });
+  } else if (isBearEngulfing) {
+    bearScore += 14;
+    reasonItems.push({ type: "pro", text: `Bearish Engulfing terkonfirmasi close M5` });
+  } else if (isBullPinBar) {
+    bullScore += 12;
+    reasonItems.push({ type: "pro", text: `Pin Bar Bullish (wick ${lowerWickRatio.toFixed(1)}x body)` });
+  } else if (isBearPinBar) {
+    bearScore += 12;
+    reasonItems.push({ type: "pro", text: `Pin Bar Bearish (wick ${upperWickRatio.toFixed(1)}x body)` });
+  } else if (isInsideBreakBull) {
+    bullScore += 10;
+    reasonItems.push({ type: "pro", text: `Inside Bar Breakout Bullish` });
+  } else if (isInsideBreakBear) {
+    bearScore += 10;
+    reasonItems.push({ type: "pro", text: `Inside Bar Breakout Bearish` });
+  } else if (isDoji) {
+    bullScore -= 6;
+    bearScore -= 6;
+    reasonItems.push({ type: "contra", text: `Candle Doji — momentum ragu-ragu` });
+  }
+
+  // Konfirmasi Struktur M15 (BOS)
+  if (m15Structure === "BOS_BULL") {
+    bullScore += 10;
+    bearScore -= 10;
+    reasonItems.push({ type: "pro", text: `M15 BOS Bullish (tembus ${m15SwingHigh.toFixed(2)})` });
+  } else if (m15Structure === "BOS_BEAR") {
+    bearScore += 10;
+    bullScore -= 10;
+    reasonItems.push({ type: "pro", text: `M15 BOS Bearish (tembus ${m15SwingLow.toFixed(2)})` });
+  }
+
   // Self-Learning Jam WIB
   const hourAdj = getSelfLearningHourAdjustment(refAccount, getNowHourWib());
   if (hourAdj.penalty !== 0) {
@@ -1320,6 +1584,11 @@ function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
   const decision = !isBlockedRegime && score >= MIN_AI_SCORE ? "VALID" : "SKIP";
 
   const slPips = resolveAdaptiveSlPips(refAccount?.riskConfig || {}, atr);
+  const swingBuf = Math.max(0.25, atr * 0.25);
+  const rawSwingDist = side === "BUY"
+    ? Math.max(1.5, price - (swingLow - swingBuf))
+    : Math.max(1.5, (swingHigh + swingBuf) - price);
+  const swingSlPips = Math.min(65, Math.max(15, Math.round((rawSwingDist / 0.1) / 5) * 5));
   const tpPips = resolveTargetTpPips(refAccount?.riskConfig || {}, slPips);
   const slPrice = Number((side === "BUY" ? price - slPips / spec.pipsPerPoint : price + slPips / spec.pipsPerPoint).toFixed(2));
   const tp1Price = Number((side === "BUY" ? price + tpPips / spec.pipsPerPoint : price - tpPips / spec.pipsPerPoint).toFixed(2));
@@ -1336,12 +1605,16 @@ function evaluateSmartM5ScalpSetup(bars, currentPrice, refAccount = null) {
     slPrice,
     tp1Price,
     recommendedSlPips: slPips,
+    swingSlPips,
+    candlePattern,
+    confirmedBarTime,
+    m15Structure,
     trendAlignment: `${side === "SELL" ? "Bearish" : "Bullish"} (M5:${m5Bull ? "↑" : "↓"} M15:${m15Bull ? "↑" : "↓"} H1:${h1Bull ? "↑" : "↓"})`,
     liquiditySweep: sweepLabel,
     regime,
     adx,
     atr,
-    engine: "SMART_SCALP_V4_2_ACTIVE",
+    engine: "SMART_SCALP_V5_SHARP_FEEDBACK",
     ema9: Number(ema9.toFixed(2)),
     ema21: Number(ema21.toFixed(2)),
     swingHigh: Number(swingHigh.toFixed(2)),
@@ -2705,6 +2978,8 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", quoteMeta = {
       : localEval;
 
   marketFeed.aiEvaluation = evalM5;
+  updateShadowTrackingOnPrice(cleanPrice, currentM5Sec);
+  recordShadowSignalIfNeeded(evalM5, localEval.confirmedBarTime);
 
   if (GEMINI_API_KEY && SERVER_AUTO_OPEN) {
     triggerGeminiEvaluationIfNeeded(bars, cleanPrice, localEval);
@@ -2877,6 +3152,7 @@ function buildStateResponsePayload(accountId, env, options = {}) {
     ddGuardStatus: guard.blocked ? `BLOCKED: ${guard.reason}` : `OK (${stats.consecLosses}/${acc.riskConfig.maxConsecLoss} SL | SL ${activeSlPips}p)`,
     lotSizeLabel: `${effectiveLot.toFixed(2)} Lot x${acc.riskConfig.entriesPerSignal || 1}`,
     newsStatus: newsCheck.blocked ? "BLOCKED" : store.state.newsConfig?.enabled ? "GUARD ON" : "NONE",
+    shadowStats: getShadowTrackingStats(),
   };
 
   const filterDate = String(options.date || "ALL").trim();
@@ -3680,6 +3956,10 @@ const server = http.createServer(async (req, res) => {
         writeVpsLog("INFO", "APP_USERS", `Akun Flutter dihapus: ${id}`);
         return sendJson(res, 200, { ok: true });
       }
+    }
+
+    if (req.method === "GET" && pathname === "/api/analytics/accuracy") {
+      return sendJson(res, 200, { ok: true, ...getShadowTrackingStats() });
     }
 
     return sendJson(res, 404, { ok: false, message: "Endpoint tidak ditemukan" });
